@@ -1,0 +1,1066 @@
+// Native Windows port of KytyPS5-Native's kyl4conv (tools/kyl4conv/kyl4conv.cpp).
+//
+// Supports:
+//   1. Converting a standard zstd ZArchive (.zar) -> KYL4 (.lz4.zar)
+//   2. Packing a directory directly -> KYL4 (.lz4.zar) in a single multi-threaded pass
+//
+// Every 64 KiB block is compressed with LZ4-HC, decompressed and byte-compared before writing.
+// On any error, the incomplete output file is closed and deleted.
+
+#include <cstdint>
+#include "zarchive/zarchivecommon.h"
+#include "sha_256.h"
+#include <lz4.h>
+#include <lz4hc.h>
+#include <zstd.h>
+
+#include <windows.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <queue>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace _ZARCHIVE;
+
+static constexpr size_t BS = COMPRESSED_BLOCK_SIZE;
+static constexpr uint64_t BATCH = 2048; // 128 MiB uncompressed per batch
+
+static std::string wide_to_utf8(std::wstring_view w)
+{
+	if (w.empty())
+		return {};
+	int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+	if (len <= 0)
+		return {};
+	std::string out((size_t)len, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
+	return out;
+}
+
+static void print_win_err(const char* prefix, const std::wstring& path, DWORD err)
+{
+	LPWSTR msg = nullptr;
+	FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+	               nullptr, err, 0, (LPWSTR)&msg, 0, nullptr);
+	std::string pathUtf8 = wide_to_utf8(path);
+	std::string msgUtf8 = msg ? wide_to_utf8(msg) : "unknown error";
+	if (msg)
+		LocalFree(msg);
+	while (!msgUtf8.empty() && (msgUtf8.back() == '\r' || msgUtf8.back() == '\n'))
+		msgUtf8.pop_back();
+	fprintf(stderr, "%s (%s): error %lu (%s)\n", prefix, pathUtf8.c_str(), (unsigned long)err, msgUtf8.c_str());
+}
+
+static bool pread_all(HANDLE h, void* b, size_t n, uint64_t off)
+{
+	uint8_t* p = static_cast<uint8_t*>(b);
+	while (n > 0)
+	{
+		DWORD chunk = static_cast<DWORD>(std::min<size_t>(n, 16u * 1024u * 1024u));
+		OVERLAPPED ov{};
+		ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+		ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+		DWORD got = 0;
+		if (!ReadFile(h, p, chunk, &got, &ov) || got == 0)
+			return false;
+		p += got;
+		n -= got;
+		off += got;
+	}
+	return true;
+}
+
+struct WinOutWriter
+{
+	HANDLE h = INVALID_HANDLE_VALUE;
+	std::wstring path;
+	Sha_256 sha{};
+	uint8_t shaHash[SIZE_OF_SHA_256_HASH]{};
+	std::vector<uint8_t> buf;
+	uint64_t opos = 0;
+
+	bool open(const std::wstring& outPath)
+	{
+		path = outPath;
+		h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+		                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+		if (h == INVALID_HANDLE_VALUE)
+		{
+			print_win_err("cannot open output", path, GetLastError());
+			return false;
+		}
+		buf.reserve(4u * 1024u * 1024u);
+		sha_256_init(&sha, shaHash);
+		return true;
+	}
+
+	bool flush_buf()
+	{
+		size_t off = 0;
+		while (off < buf.size())
+		{
+			DWORD chunk = static_cast<DWORD>(std::min<size_t>(buf.size() - off, 16u * 1024u * 1024u));
+			DWORD written = 0;
+			if (!WriteFile(h, buf.data() + off, chunk, &written, nullptr) || written == 0)
+			{
+				print_win_err("write failed", path, GetLastError());
+				return false;
+			}
+			off += written;
+		}
+		buf.clear();
+		return true;
+	}
+
+	bool write_raw(const void* data, size_t n)
+	{
+		const uint8_t* p = static_cast<const uint8_t*>(data);
+		const size_t cap = 4u * 1024u * 1024u;
+		while (n > 0)
+		{
+			size_t space = cap - buf.size();
+			if (space == 0)
+			{
+				if (!flush_buf())
+					return false;
+				space = cap;
+			}
+			size_t take = std::min(n, space);
+			buf.insert(buf.end(), p, p + take);
+			p += take;
+			n -= take;
+			opos += take;
+		}
+		return true;
+	}
+
+	bool write_hashed(const void* data, size_t n)
+	{
+		sha_256_write(&sha, data, n);
+		return write_raw(data, n);
+	}
+
+	bool finish()
+	{
+		if (!flush_buf())
+			return false;
+		if (!FlushFileBuffers(h))
+		{
+			print_win_err("FlushFileBuffers failed", path, GetLastError());
+			return false;
+		}
+		if (!CloseHandle(h))
+		{
+			h = INVALID_HANDLE_VALUE;
+			print_win_err("CloseHandle failed", path, GetLastError());
+			return false;
+		}
+		h = INVALID_HANDLE_VALUE;
+		return true;
+	}
+
+	void abort_and_delete()
+	{
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(h);
+			h = INVALID_HANDLE_VALUE;
+		}
+		if (!path.empty())
+		{
+			DeleteFileW(path.c_str());
+			fprintf(stderr, "removed %s\n", wide_to_utf8(path).c_str());
+		}
+	}
+
+	~WinOutWriter()
+	{
+		if (h != INVALID_HANDLE_VALUE)
+			CloseHandle(h);
+	}
+};
+
+static bool lz4_compress_blocks(const uint8_t* inData,
+                                const std::vector<uint64_t>& batchOffsets,
+                                const std::vector<uint32_t>& batchSizes,
+                                bool inputIsZstd,
+                                uint64_t count,
+                                int level,
+                                int nth,
+                                std::vector<std::vector<uint8_t>>& enc)
+{
+	std::atomic<uint64_t> idx{0};
+	std::atomic<bool> bad{false};
+	auto work = [&]()
+	{
+		ZSTD_DCtx* dc = inputIsZstd ? ZSTD_createDCtx() : nullptr;
+		void* hc = malloc(LZ4_sizeofStateHC());
+		if (hc == nullptr || (inputIsZstd && dc == nullptr))
+		{
+			fprintf(stderr, "out of memory\n");
+			bad = true;
+			free(hc);
+			if (dc)
+				ZSTD_freeDCtx(dc);
+			return;
+		}
+		std::vector<uint8_t> raw(BS), back(BS), tmp((size_t)LZ4_compressBound((int)BS));
+		for (;;)
+		{
+			uint64_t i = idx++;
+			if (i >= count || bad.load(std::memory_order_relaxed))
+				break;
+			const uint8_t* src = inData + batchOffsets[i];
+			const uint8_t* plain = nullptr;
+			if (inputIsZstd)
+			{
+				uint32_t sz = batchSizes[i];
+				if (sz == BS)
+				{
+					plain = src;
+				}
+				else
+				{
+					if (ZSTD_decompressDCtx(dc, raw.data(), BS, src, sz) != BS)
+					{
+						fprintf(stderr, "zstd decompress failed\n");
+						bad = true;
+						break;
+					}
+					plain = raw.data();
+				}
+			}
+			else
+			{
+				plain = src;
+			}
+			int n = LZ4_compress_HC_extStateHC(hc, (const char*)plain, (char*)tmp.data(), (int)BS, (int)tmp.size(), level);
+			auto& o = enc[i];
+			if (n <= 0 || (size_t)n >= BS)
+			{
+				o.assign(plain, plain + BS);
+				continue;
+			}
+			if (LZ4_decompress_safe((const char*)tmp.data(), (char*)back.data(), n, (int)BS) != (int)BS ||
+			    memcmp(back.data(), plain, BS) != 0)
+			{
+				fprintf(stderr, "LZ4 round-trip verification failed\n");
+				bad = true;
+				break;
+			}
+			o.assign(tmp.begin(), tmp.begin() + n);
+		}
+		free(hc);
+		if (dc)
+			ZSTD_freeDCtx(dc);
+	};
+
+	std::vector<std::thread> th;
+	th.reserve((size_t)nth);
+	for (int i = 0; i < nth; i++)
+		th.emplace_back(work);
+	for (auto& t : th)
+		t.join();
+	return !bad;
+}
+
+static bool write_offset_records_and_footer(WinOutWriter& out,
+                                            Footer& nf,
+                                            const std::vector<uint32_t>& osz,
+                                            uint64_t nblk,
+                                            size_t nrec,
+                                            const std::function<bool(Footer&)>& writeSections)
+{
+	nf.sectionCompressedData = {0, out.opos};
+	while ((out.opos % 8) != 0)
+	{
+		uint8_t zero = 0;
+		if (!out.write_hashed(&zero, 1))
+			return false;
+	}
+	std::vector<CompressionOffsetRecord> nr(nrec);
+	uint64_t o = 0;
+	for (size_t r = 0; r < nrec; r++)
+	{
+		nr[r].baseOffset = o;
+		for (size_t i = 0; i < ENTRIES_PER_OFFSETRECORD; i++)
+		{
+			uint64_t b = (uint64_t)r * ENTRIES_PER_OFFSETRECORD + i;
+			uint32_t s = b < nblk ? osz[b] : 1;
+			nr[r].size[i] = (uint16_t)(s - 1);
+			if (b < nblk)
+				o += s;
+		}
+	}
+	CompressionOffsetRecord::Serialize(nr.data(), nrec, nr.data());
+	nf.sectionOffsetRecords = {out.opos, nrec * sizeof(CompressionOffsetRecord)};
+	if (!out.write_hashed(nr.data(), nf.sectionOffsetRecords.size))
+		return false;
+
+	if (!writeSections(nf))
+		return false;
+
+	nf.magic = Footer::kMagic;
+	nf.version = Footer::kVersionKYL4;
+	nf.totalSize = out.opos + sizeof(Footer);
+	memset(nf.integrityHash, 0, sizeof(nf.integrityHash));
+	Footer tmp{};
+	Footer::Serialize(&nf, &tmp);
+	sha_256_write(&out.sha, &tmp, sizeof(tmp));
+	sha_256_close(&out.sha);
+	memcpy(nf.integrityHash, out.shaHash, sizeof(nf.integrityHash));
+	Footer::Serialize(&nf, &tmp);
+	if (!out.write_raw(&tmp, sizeof(tmp)))
+		return false;
+	return out.finish();
+}
+
+static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, int level, int nth)
+{
+	HANDLE ih = CreateFileW(inPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+	                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+	if (ih == INVALID_HANDLE_VALUE)
+	{
+		print_win_err("cannot open input", inPath, GetLastError());
+		return 1;
+	}
+	LARGE_INTEGER li{};
+	if (!GetFileSizeEx(ih, &li) || li.QuadPart < (LONGLONG)sizeof(Footer))
+	{
+		fprintf(stderr, "not a zstd ZArchive (file too small)\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	uint64_t fsize = static_cast<uint64_t>(li.QuadPart);
+	Footer f{};
+	if (!pread_all(ih, &f, sizeof(f), fsize - sizeof(f)))
+	{
+		fprintf(stderr, "cannot read footer\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	Footer::Deserialize(&f, &f);
+	if (f.magic != Footer::kMagic || f.totalSize != fsize)
+	{
+		fprintf(stderr, "not a valid ZArchive\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	if (f.version == Footer::kVersionKYL4)
+	{
+		fprintf(stderr, "input is already a KYL4 ZArchive\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	if (f.version != Footer::kVersion1)
+	{
+		fprintf(stderr, "unsupported ZArchive version 0x%08x\n", f.version);
+		CloseHandle(ih);
+		return 1;
+	}
+	if (f.sectionCompressedData.offset != 0 ||
+	    !f.sectionCompressedData.IsWithinValidRange(fsize) ||
+	    !f.sectionOffsetRecords.IsWithinValidRange(fsize) ||
+	    !f.sectionNames.IsWithinValidRange(fsize) ||
+	    !f.sectionFileTree.IsWithinValidRange(fsize) ||
+	    !f.sectionMetaDirectory.IsWithinValidRange(fsize) ||
+	    !f.sectionMetaData.IsWithinValidRange(fsize) ||
+	    (f.sectionOffsetRecords.size % sizeof(CompressionOffsetRecord)) != 0)
+	{
+		fprintf(stderr, "corrupt ZArchive section offsets\n");
+		CloseHandle(ih);
+		return 1;
+	}
+
+	size_t nrec = static_cast<size_t>(f.sectionOffsetRecords.size / sizeof(CompressionOffsetRecord));
+	if (nrec == 0)
+	{
+		fprintf(stderr, "empty offset records\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	std::vector<CompressionOffsetRecord> rec(nrec);
+	if (!pread_all(ih, rec.data(), f.sectionOffsetRecords.size, f.sectionOffsetRecords.offset))
+	{
+		fprintf(stderr, "cannot read offset records\n");
+		CloseHandle(ih);
+		return 1;
+	}
+	CompressionOffsetRecord::Deserialize(rec.data(), nrec, rec.data());
+
+	uint64_t nblk = (uint64_t)nrec * ENTRIES_PER_OFFSETRECORD;
+	std::vector<uint64_t> ioff(nblk);
+	std::vector<uint32_t> isz(nblk);
+	for (size_t r = 0; r < nrec; r++)
+	{
+		uint64_t o = rec[r].baseOffset;
+		for (size_t i = 0; i < ENTRIES_PER_OFFSETRECORD; i++)
+		{
+			uint64_t b = (uint64_t)r * ENTRIES_PER_OFFSETRECORD + i;
+			ioff[b] = o;
+			isz[b] = (uint32_t)rec[r].size[i] + 1u;
+			o += isz[b];
+		}
+	}
+	while (nblk > 0 && ioff[nblk - 1] >= f.sectionCompressedData.size)
+		nblk--;
+	for (uint64_t b = 0; b < nblk; b++)
+	{
+		if (ioff[b] > f.sectionCompressedData.size || isz[b] > f.sectionCompressedData.size - ioff[b])
+		{
+			fprintf(stderr, "corrupt block span at block %llu\n", (unsigned long long)b);
+			CloseHandle(ih);
+			return 1;
+		}
+	}
+
+	printf("%s: %.2f GB, %llu blocks (%.2f GB raw), %zu offset records, LZ4-HC level %d, %d threads\n",
+	       wide_to_utf8(inPath).c_str(), fsize / 1e9, (unsigned long long)nblk,
+	       nblk * (double)BS / 1e9, nrec, level, nth);
+	fflush(stdout);
+
+	WinOutWriter out;
+	if (!out.open(outPath))
+	{
+		CloseHandle(ih);
+		return 1;
+	}
+
+	std::vector<uint32_t> osz(nblk);
+	uint64_t rawBlocks = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	auto readBatch = [&](uint64_t b0) -> std::vector<uint8_t>
+	{
+		std::vector<uint8_t> v;
+		if (b0 >= nblk)
+			return v;
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		uint64_t a = ioff[b0];
+		uint64_t e = ioff[b1 - 1] + isz[b1 - 1];
+		v.resize((size_t)(e - a));
+		if (!pread_all(ih, v.data(), v.size(), f.sectionCompressedData.offset + a))
+			v.clear();
+		return v;
+	};
+
+	auto next = std::async(std::launch::async, readBatch, 0);
+	std::vector<std::vector<uint8_t>> enc(BATCH);
+	std::vector<uint64_t> batchOffsets(BATCH);
+	std::vector<uint32_t> batchSizes(BATCH);
+
+	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
+	{
+		std::vector<uint8_t> in = next.get();
+		if (in.empty())
+		{
+			fprintf(stderr, "read failed at block %llu\n", (unsigned long long)b0);
+			out.abort_and_delete();
+			CloseHandle(ih);
+			return 1;
+		}
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		next = std::async(std::launch::async, readBatch, b0 + BATCH);
+		uint64_t cnt = b1 - b0;
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			batchOffsets[i] = ioff[b0 + i] - ioff[b0];
+			batchSizes[i] = isz[b0 + i];
+		}
+		if (!lz4_compress_blocks(in.data(), batchOffsets, batchSizes, true, cnt, level, nth, enc))
+		{
+			if (next.valid())
+				next.wait();
+			out.abort_and_delete();
+			CloseHandle(ih);
+			return 1;
+		}
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			auto& o = enc[i];
+			osz[b0 + i] = (uint32_t)o.size();
+			if (o.size() == BS)
+				rawBlocks++;
+			if (!out.write_hashed(o.data(), o.size()))
+			{
+				if (next.valid())
+					next.wait();
+				out.abort_and_delete();
+				CloseHandle(ih);
+				return 1;
+			}
+		}
+		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		if ((b0 / BATCH) % 16 == 0 || b1 == nblk)
+		{
+			printf("  %5.1f%%  in %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
+			       100.0 * b1 / nblk, (ioff[b1 - 1] + isz[b1 - 1]) / 1e9, out.opos / 1e9,
+			       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
+			fflush(stdout);
+		}
+	}
+	if (next.valid())
+		next.get();
+
+	Footer nf = f;
+	auto copySections = [&](Footer& dstFooter) -> bool
+	{
+		auto copySec = [&](Footer::OffsetInfo src, Footer::OffsetInfo& dst) -> bool
+		{
+			dst = {out.opos, src.size};
+			if (src.size == 0)
+				return true;
+			std::vector<uint8_t> v((size_t)src.size);
+			if (!pread_all(ih, v.data(), v.size(), src.offset))
+			{
+				fprintf(stderr, "cannot read metadata section\n");
+				return false;
+			}
+			return out.write_hashed(v.data(), v.size());
+		};
+		return copySec(f.sectionNames, dstFooter.sectionNames) &&
+		       copySec(f.sectionFileTree, dstFooter.sectionFileTree) &&
+		       copySec(f.sectionMetaDirectory, dstFooter.sectionMetaDirectory) &&
+		       copySec(f.sectionMetaData, dstFooter.sectionMetaData);
+	};
+
+	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, copySections))
+	{
+		out.abort_and_delete();
+		CloseHandle(ih);
+		return 1;
+	}
+	CloseHandle(ih);
+	printf("done: %.2f GB -> %.2f GB (%.1f%% of zstd), %llu blocks stored raw\n",
+	       fsize / 1e9, out.opos / 1e9, 100.0 * out.opos / fsize, (unsigned long long)rawBlocks);
+	return 0;
+}
+
+// --- Direct folder -> KYL4 .lz4.zar packer (matches ZArchiveWriter layout) ---
+
+struct PackNode
+{
+	bool isFile;
+	uint32_t nameIndex;
+	uint64_t fileOffset = 0;
+	uint64_t fileSize = 0;
+	uint32_t nodeStartIndex = 0xFFFFFFFFu;
+	std::vector<PackNode*> subnodes;
+	PackNode(bool f, uint32_t ni) : isFile(f), nameIndex(ni) {}
+};
+
+struct InputFileItem
+{
+	fs::path path;
+	uint64_t size;
+};
+
+struct TreeBuilder
+{
+	PackNode root{false, 0x7FFFFFFFu};
+	std::vector<std::unique_ptr<PackNode>> owned;
+	std::vector<std::string> nodeNames;
+	std::unordered_map<std::string, uint32_t> nameLookup;
+	std::vector<InputFileItem> files;
+	uint64_t totalBytes = 0;
+
+	uint32_t create_name(std::string_view name)
+	{
+		auto it = nameLookup.find(std::string(name));
+		if (it != nameLookup.end())
+			return it->second;
+		uint32_t idx = (uint32_t)nodeNames.size();
+		nodeNames.emplace_back(name);
+		nameLookup.emplace(nodeNames.back(), idx);
+		return idx;
+	}
+
+	static PackNode* find_subnode(const std::vector<std::string>& names, PackNode* parent, std::string_view name)
+	{
+		for (PackNode* c : parent->subnodes)
+		{
+			if (CompareNodeNameBool(names[c->nameIndex], name))
+				return c;
+		}
+		return nullptr;
+	}
+
+	PackNode* get_dir(std::string_view dirPath)
+	{
+		PackNode* cur = &root;
+		std::string_view parser = dirPath;
+		std::string_view node;
+		while (GetNextPathNode(parser, node))
+		{
+			PackNode* next = find_subnode(nodeNames, cur, node);
+			if (!next || next->isFile)
+				return nullptr;
+			cur = next;
+		}
+		return cur;
+	}
+
+	bool add_dir(std::string_view relPath)
+	{
+		while (!relPath.empty() && (relPath.back() == '/' || relPath.back() == '\\'))
+			relPath.remove_suffix(1);
+		std::string_view dirName;
+		std::string_view parentPath = relPath;
+		SplitFilenameFromPath(parentPath, dirName);
+		PackNode* parent = get_dir(parentPath);
+		if (!parent || find_subnode(nodeNames, parent, dirName))
+			return false;
+		auto node = std::make_unique<PackNode>(false, create_name(dirName));
+		parent->subnodes.push_back(node.get());
+		owned.push_back(std::move(node));
+		return true;
+	}
+
+	bool add_file(std::string_view relPath, const fs::path& fullPath, uint64_t size)
+	{
+		std::string_view fileName;
+		std::string_view parentPath = relPath;
+		SplitFilenameFromPath(parentPath, fileName);
+		PackNode* parent = get_dir(parentPath);
+		if (!parent || find_subnode(nodeNames, parent, fileName))
+			return false;
+		auto node = std::make_unique<PackNode>(true, create_name(fileName));
+		node->fileOffset = totalBytes;
+		node->fileSize = size;
+		parent->subnodes.push_back(node.get());
+		owned.push_back(std::move(node));
+		files.push_back({fullPath, size});
+		totalBytes += size;
+		return true;
+	}
+};
+
+static std::string u8_to_std_string(const std::u8string& s)
+{
+	return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
+static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int level, int nth)
+{
+	fs::path inDir(inDirW);
+	TreeBuilder tb;
+	std::error_code ec;
+	for (auto it = fs::recursive_directory_iterator(inDir, fs::directory_options::skip_permission_denied, ec);
+	     it != fs::recursive_directory_iterator(); it.increment(ec))
+	{
+		if (ec)
+		{
+			fprintf(stderr, "directory scan error: %s\n", ec.message().c_str());
+			return 1;
+		}
+		if (it->is_symlink())
+			continue;
+		fs::path rel = fs::relative(it->path(), inDir, ec);
+		if (ec)
+		{
+			fprintf(stderr, "relative path error: %s\n", ec.message().c_str());
+			return 1;
+		}
+		std::string relUtf8 = u8_to_std_string(rel.generic_u8string());
+		if (it->is_directory())
+		{
+			if (!tb.add_dir(relUtf8))
+			{
+				fprintf(stderr, "failed to register directory: %s\n", relUtf8.c_str());
+				return 1;
+			}
+		}
+		else if (it->is_regular_file())
+		{
+			uint64_t sz = (uint64_t)it->file_size(ec);
+			if (ec)
+			{
+				fprintf(stderr, "cannot stat file: %s\n", relUtf8.c_str());
+				return 1;
+			}
+			if (!tb.add_file(relUtf8, it->path(), sz))
+			{
+				fprintf(stderr, "failed to register file: %s\n", relUtf8.c_str());
+				return 1;
+			}
+		}
+	}
+
+	uint64_t nblk = tb.totalBytes == 0 ? 1 : (tb.totalBytes + BS - 1) / BS;
+	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
+
+	printf("%s: %zu files, %.2f GB raw, %llu blocks, LZ4-HC level %d, %d threads\n",
+	       wide_to_utf8(inDirW).c_str(), tb.files.size(), tb.totalBytes / 1e9,
+	       (unsigned long long)nblk, level, nth);
+	fflush(stdout);
+
+	WinOutWriter out;
+	if (!out.open(outPath))
+		return 1;
+
+	struct StreamState
+	{
+		const std::vector<InputFileItem>& files;
+		size_t fileIdx = 0;
+		HANDLE curH = INVALID_HANDLE_VALUE;
+		uint64_t curRem = 0;
+		uint64_t bytesReadTotal = 0;
+
+		~StreamState()
+		{
+			if (curH != INVALID_HANDLE_VALUE)
+				CloseHandle(curH);
+		}
+
+		bool read_into(uint8_t* dst, size_t want)
+		{
+			size_t filled = 0;
+			while (filled < want)
+			{
+				while (curRem == 0)
+				{
+					if (curH != INVALID_HANDLE_VALUE)
+					{
+						CloseHandle(curH);
+						curH = INVALID_HANDLE_VALUE;
+					}
+					if (fileIdx >= files.size())
+					{
+						// Pad remainder of final 64 KiB block with zeros
+						memset(dst + filled, 0, want - filled);
+						return true;
+					}
+					const auto& item = files[fileIdx++];
+					if (item.size == 0)
+						continue;
+					curH = CreateFileW(item.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+					                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+					if (curH == INVALID_HANDLE_VALUE)
+					{
+						print_win_err("cannot open input file", item.path.wstring(), GetLastError());
+						return false;
+					}
+					curRem = item.size;
+				}
+				size_t take = (size_t)std::min<uint64_t>(want - filled, curRem);
+				DWORD got = 0;
+				DWORD chunk = (DWORD)std::min<size_t>(take, 16u * 1024u * 1024u);
+				if (!ReadFile(curH, dst + filled, chunk, &got, nullptr) || got == 0)
+				{
+					print_win_err("read failed", files[fileIdx - 1].path.wstring(), GetLastError());
+					return false;
+				}
+				filled += got;
+				curRem -= got;
+				bytesReadTotal += got;
+			}
+			return true;
+		}
+	} stream{tb.files};
+
+	auto readBatch = [&](uint64_t b0) -> std::vector<uint8_t>
+	{
+		std::vector<uint8_t> v;
+		if (b0 >= nblk)
+			return v;
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		size_t bytes = (size_t)((b1 - b0) * BS);
+		v.resize(bytes);
+		if (!stream.read_into(v.data(), bytes))
+			v.clear();
+		return v;
+	};
+
+	std::vector<uint32_t> osz(nblk);
+	uint64_t rawBlocks = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	auto next = std::async(std::launch::async, readBatch, 0);
+	std::vector<std::vector<uint8_t>> enc(BATCH);
+	std::vector<uint64_t> batchOffsets(BATCH);
+	std::vector<uint32_t> batchSizes(BATCH, (uint32_t)BS);
+	for (uint64_t i = 0; i < BATCH; i++)
+		batchOffsets[i] = i * BS;
+
+	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
+	{
+		std::vector<uint8_t> in = next.get();
+		if (in.empty())
+		{
+			out.abort_and_delete();
+			return 1;
+		}
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		next = std::async(std::launch::async, readBatch, b0 + BATCH);
+		uint64_t cnt = b1 - b0;
+		if (!lz4_compress_blocks(in.data(), batchOffsets, batchSizes, false, cnt, level, nth, enc))
+		{
+			if (next.valid())
+				next.wait();
+			out.abort_and_delete();
+			return 1;
+		}
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			auto& o = enc[i];
+			osz[b0 + i] = (uint32_t)o.size();
+			if (o.size() == BS)
+				rawBlocks++;
+			if (!out.write_hashed(o.data(), o.size()))
+			{
+				if (next.valid())
+					next.wait();
+				out.abort_and_delete();
+				return 1;
+			}
+		}
+		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		if ((b0 / BATCH) % 16 == 0 || b1 == nblk)
+		{
+			uint64_t rawDone = std::min(b1 * BS, tb.totalBytes);
+			printf("  %5.1f%%  raw %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
+			       100.0 * b1 / nblk, rawDone / 1e9, out.opos / 1e9,
+			       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
+			fflush(stdout);
+		}
+	}
+	if (next.valid())
+		next.get();
+
+	if (stream.bytesReadTotal != tb.totalBytes)
+	{
+		fprintf(stderr, "input size changed while reading (%llu vs %llu)\n",
+		        (unsigned long long)stream.bytesReadTotal, (unsigned long long)tb.totalBytes);
+		out.abort_and_delete();
+		return 1;
+	}
+
+	Footer nf{};
+	auto writeTreeAndNames = [&](Footer& dstFooter) -> bool
+	{
+		// 1. Name table
+		dstFooter.sectionNames.offset = out.opos;
+		std::vector<uint32_t> nameOffsets(tb.nodeNames.size());
+		uint32_t curNameOff = 0;
+		for (size_t i = 0; i < tb.nodeNames.size(); i++)
+		{
+			nameOffsets[i] = curNameOff;
+			std::string_view name = tb.nodeNames[i];
+			if (name.size() > 0x7FFF)
+				name = name.substr(0, 0x7FFF);
+			if (name.size() >= 0x80)
+			{
+				uint8_t hdr[2] = {(uint8_t)((name.size() & 0x7F) | 0x80), (uint8_t)(name.size() >> 7)};
+				if (!out.write_hashed(hdr, 2))
+					return false;
+				curNameOff += 2;
+			}
+			else
+			{
+				uint8_t hdr[1] = {(uint8_t)(name.size() & 0x7F)};
+				if (!out.write_hashed(hdr, 1))
+					return false;
+				curNameOff += 1;
+			}
+			if (!out.write_hashed(name.data(), name.size()))
+				return false;
+			curNameOff += (uint32_t)name.size();
+		}
+		dstFooter.sectionNames.size = out.opos - dstFooter.sectionNames.offset;
+
+		// 2. File tree (BFS, lexicographically sorted per directory)
+		std::queue<PackNode*> q;
+		q.push(&tb.root);
+		uint32_t currentIndex = 1;
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			if (node->isFile)
+			{
+				node->nodeStartIndex = 0xFFFFFFFFu;
+				continue;
+			}
+			std::sort(node->subnodes.begin(), node->subnodes.end(),
+			          [&](PackNode* a, PackNode* b)
+			          {
+				          return CompareNodeName(tb.nodeNames[a->nameIndex], tb.nodeNames[b->nameIndex]) > 0;
+			          });
+			node->nodeStartIndex = currentIndex;
+			currentIndex += (uint32_t)node->subnodes.size();
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+
+		dstFooter.sectionFileTree.offset = out.opos;
+		q.push(&tb.root);
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			FileDirectoryEntry tmp{};
+			tmp.SetTypeAndNameOffset(node->isFile, node == &tb.root ? 0x7FFFFFFFu : nameOffsets[node->nameIndex]);
+			if (node->isFile)
+			{
+				tmp.SetFileOffset(node->fileOffset);
+				tmp.SetFileSize(node->fileSize);
+			}
+			else
+			{
+				tmp.directoryRecord.nodeStartIndex = node->nodeStartIndex;
+				tmp.directoryRecord.count = (uint32_t)node->subnodes.size();
+				tmp.directoryRecord._reserved = 0;
+			}
+			FileDirectoryEntry::Serialize(&tmp, 1, &tmp);
+			if (!out.write_hashed(&tmp, sizeof(tmp)))
+				return false;
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+		dstFooter.sectionFileTree.size = out.opos - dstFooter.sectionFileTree.offset;
+
+		// 3. Empty metadata sections
+		dstFooter.sectionMetaDirectory = {out.opos, 0};
+		dstFooter.sectionMetaData = {out.opos, 0};
+		return true;
+	};
+
+	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, writeTreeAndNames))
+	{
+		out.abort_and_delete();
+		return 1;
+	}
+	double pct = tb.totalBytes ? (100.0 * out.opos / tb.totalBytes) : 0.0;
+	printf("done: %.2f GB raw -> %.2f GB KYL4 (%.1f%%), %llu blocks stored raw\n",
+	       tb.totalBytes / 1e9, out.opos / 1e9, pct, (unsigned long long)rawBlocks);
+	return 0;
+}
+
+static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir)
+{
+	std::wstring p = rawInPath;
+	while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
+		p.pop_back();
+	if (isDir)
+	{
+		if (p.size() <= 3 && p.find(L':') != std::wstring::npos)
+			return p + (p.back() == L'\\' || p.back() == L'/' ? L"archive.lz4.zar" : L"\\archive.lz4.zar");
+		return p + L".lz4.zar";
+	}
+	if (p.size() >= 8 && _wcsicmp(p.c_str() + p.size() - 8, L".lz4.zar") == 0)
+		return p;
+	if (p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".zar") == 0)
+		return p.substr(0, p.size() - 4) + L".lz4.zar";
+	return p + L".lz4.zar";
+}
+
+int main()
+{
+	SetConsoleOutputCP(CP_UTF8);
+	DWORD pids[2]{};
+	bool ownConsole = (GetConsoleProcessList(pids, 2) == 1);
+	auto pauseIfOwnConsole = [&]()
+	{
+		if (ownConsole)
+		{
+			printf("\nPress Enter to exit...");
+			fflush(stdout);
+			int ch;
+			while ((ch = getchar()) != '\n' && ch != EOF) {}
+		}
+	};
+
+	int wargc = 0;
+	LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+	if (!wargv)
+	{
+		fprintf(stderr, "CommandLineToArgvW failed\n");
+		pauseIfOwnConsole();
+		return 1;
+	}
+	int defaultThreads = (int)std::thread::hardware_concurrency();
+	if (defaultThreads <= 0)
+		defaultThreads = 8;
+	if (wargc < 2)
+	{
+		fprintf(stderr,
+		        "usage: %s <in.zar | game_folder> [out.lz4.zar] [hc_level=6] [threads=%d]\n"
+		        "Tip: you can also drag and drop a .zar file or game folder onto kyl4conv.exe.\n",
+		        wide_to_utf8(wargv[0]).c_str(), defaultThreads);
+		LocalFree(wargv);
+		pauseIfOwnConsole();
+		return 2;
+	}
+
+	std::wstring inPath = wargv[1];
+	std::wstring outPath;
+	int level = 6;
+	int nth = defaultThreads;
+	bool autoOut = (wargc == 2);
+	if (!autoOut)
+	{
+		outPath = wargv[2];
+		level = wargc > 3 ? _wtoi(wargv[3]) : 6;
+		nth = wargc > 4 ? _wtoi(wargv[4]) : defaultThreads;
+	}
+	LocalFree(wargv);
+
+	level = std::clamp(level, (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX);
+	nth = std::max(1, nth);
+
+	std::error_code ec;
+	bool isDir = fs::is_directory(inPath, ec);
+	bool isFile = !isDir && fs::is_regular_file(inPath, ec);
+	if (!isDir && !isFile)
+	{
+		fprintf(stderr, "input not found: %s\n", wide_to_utf8(inPath).c_str());
+		pauseIfOwnConsole();
+		return 1;
+	}
+
+	if (autoOut)
+	{
+		outPath = derive_default_output(inPath, isDir);
+		printf("Output: %s\n", wide_to_utf8(outPath).c_str());
+		if (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
+		{
+			printf("Output file already exists. Overwrite? [y/N]: ");
+			fflush(stdout);
+			char ans[16]{};
+			if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y'))
+			{
+				printf("Cancelled.\n");
+				pauseIfOwnConsole();
+				return 1;
+			}
+		}
+	}
+
+	if (fs::exists(outPath, ec) && fs::equivalent(inPath, outPath, ec))
+	{
+		fprintf(stderr, "input and output paths must be different\n");
+		pauseIfOwnConsole();
+		return 1;
+	}
+
+	int rc = isDir ? pack_dir(inPath, outPath, level, nth)
+	               : convert_zar(inPath, outPath, level, nth);
+	pauseIfOwnConsole();
+	return rc;
+}
