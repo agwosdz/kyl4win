@@ -4,8 +4,13 @@
 //   1. Converting a standard zstd ZArchive (.zar) -> KYL4 (.lz4.zar)
 //   2. Packing a directory directly -> KYL4 (.lz4.zar) in a single multi-threaded pass
 //
-// Every 64 KiB block is compressed with LZ4-HC, decompressed and byte-compared before writing.
-// On any error, the incomplete output file is closed and deleted.
+// Every 64 KiB block is compressed with LZ4-HC, decompressed and byte-compared before writing
+// (disable with --no-verify). Conversions verify the input archive's SHA-256 integrity hash
+// before converting (disable with --no-verify). On any error, the incomplete output file is
+// closed and deleted.
+//
+// Flags (after the required positional arguments):
+//   --no-verify     skip input integrity verification and per-block round-trip checks
 
 #include <cstdint>
 #include "zarchive/zarchivecommon.h"
@@ -20,14 +25,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <future>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -196,6 +202,138 @@ struct WinOutWriter
 	}
 };
 
+// Asynchronous batch reader: one worker thread fills a ring of preallocated buffers
+// (ping-pong style) while the main thread consumes them. Avoids the per-batch
+// std::async + fresh-allocation pattern of the original port.
+//
+// Protocol: the worker fills slot (n % ringSize) with batch n and marks it ready. The
+// main thread waits for batch n to be ready, reads the returned pointer, and — only
+// AFTER it is completely done with the buffer (compression finished) — calls release(n)
+// to free the slot. The worker only refills a slot once it has been released, so the
+// buffer is never overwritten while the main thread is still using it. Ring size >= 2
+// lets the worker prefetch the next batch while the main thread compresses the current one.
+class BatchReader
+{
+public:
+	// readFn receives the starting BLOCK index (b0) and a destination buffer of
+	// `batchBytes` bytes; it must fill exactly the bytes for blocks [b0, b0+batchBlocks).
+	// The worker stops after enqueuing enough batches to cover `totalBlocks` blocks.
+	BatchReader(std::function<bool(uint64_t b0, uint8_t* dst, size_t bytes)> readFn,
+	            size_t batchBlocks, size_t batchBytes, size_t ringSize, uint64_t totalBlocks)
+		: m_readFn(std::move(readFn)), m_batchBlocks(batchBlocks), m_batchBytes(batchBytes),
+		  m_ringSize(ringSize), m_buffers(ringSize, std::vector<uint8_t>(batchBytes)),
+		  m_ready(ringSize, UINT64_MAX), m_failed(ringSize, false), m_totalBlocks(totalBlocks)
+	{
+		m_worker = std::thread([this] { workerLoop(); });
+	}
+
+	~BatchReader()
+	{
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			m_stop = true;
+		}
+		m_cv.notify_all();
+		if (m_worker.joinable())
+			m_worker.join();
+	}
+
+	// Blocks until batch `n` is ready in its slot and returns the data pointer.
+	// The caller MUST call release(n) once it is done with the buffer; until then the
+	// worker will not overwrite that slot. Returns nullptr on read error / shutdown.
+	const uint8_t* get(uint64_t n)
+	{
+		std::unique_lock<std::mutex> lk(m_mutex);
+		m_cv.wait(lk, [&] { return m_stop || m_ready[n % m_ringSize] == n || m_failed[n % m_ringSize]; });
+		if (m_stop || m_failed[n % m_ringSize])
+			return nullptr;
+		return m_buffers[n % m_ringSize].data();
+	}
+
+	// Marks batch `n`'s slot as consumed; the worker may now refill it.
+	void release(uint64_t n)
+	{
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			m_ready[n % m_ringSize] = UINT64_MAX;
+		}
+		m_cv.notify_all();
+	}
+
+private:
+	void workerLoop()
+	{
+		for (uint64_t n = 0; n * m_batchBlocks < m_totalBlocks; n++)
+		{
+			{
+				std::unique_lock<std::mutex> lk(m_mutex);
+				// Wait until this slot is free (never filled, or released by the main thread).
+				m_cv.wait(lk, [&] { return m_stop || m_ready[n % m_ringSize] == UINT64_MAX; });
+				if (m_stop)
+					return;
+			}
+			uint64_t b0 = n * m_batchBlocks;
+			bool ok = m_readFn(b0, m_buffers[n % m_ringSize].data(), m_batchBytes);
+			{
+				std::lock_guard<std::mutex> lk(m_mutex);
+				if (ok)
+					m_ready[n % m_ringSize] = n;
+				else
+					m_failed[n % m_ringSize] = true;
+			}
+			m_cv.notify_all();
+		}
+		// All batches enqueued; wake the main thread in case it is waiting on a slot.
+		m_cv.notify_all();
+	}
+
+	std::function<bool(uint64_t, uint8_t*, size_t)> m_readFn;
+	size_t m_batchBlocks; // blocks per batch
+	size_t m_batchBytes;  // bytes per batch
+	size_t m_ringSize;
+	uint64_t m_totalBlocks;
+	std::vector<std::vector<uint8_t>> m_buffers;
+	std::thread m_worker;
+	std::mutex m_mutex;
+	std::condition_variable m_cv;
+	bool m_stop = false;
+	std::vector<uint64_t> m_ready; // per-slot: batch number ready for consumption, UINT64_MAX = empty
+	std::vector<bool> m_failed;
+};
+
+// Verify a ZArchive's SHA-256 integrity hash using the same scheme as ZArchiveWriter:
+// the writer hashes every byte it outputs from offset 0 (compressed data, padding,
+// offset records, name table, file tree, metadata sections) via OutputData, then hashes
+// the serialized footer with integrityHash zeroed and closes. So the verified range is
+// [0, footerOffset) plus the zeroed-hash footer, where footerOffset = fsize - sizeof(Footer).
+static bool verify_zar_integrity(HANDLE h, const Footer& f, uint64_t fsize)
+{
+	uint64_t footerOff = fsize - sizeof(Footer);
+	Sha_256 sha{};
+	uint8_t hash[SIZE_OF_SHA_256_HASH]{};
+	sha_256_init(&sha, hash);
+
+	// Hash everything before the footer (compressed data + pad + records + names + tree + meta).
+	std::vector<uint8_t> chunk(std::min<uint64_t>(footerOff, 16u * 1024u * 1024u));
+	for (uint64_t off = 0; off < footerOff; off += chunk.size())
+	{
+		size_t n = (size_t)std::min<uint64_t>(chunk.size(), footerOff - off);
+		if (!pread_all(h, chunk.data(), n, off))
+			return false;
+		sha_256_write(&sha, chunk.data(), n);
+	}
+
+	// Hash footer with zeroed integrity hash.
+	Footer fz = f;
+	memset(fz.integrityHash, 0, sizeof(fz.integrityHash));
+	Footer tmp{};
+	Footer::Serialize(&fz, &tmp);
+	sha_256_write(&sha, &tmp, sizeof(tmp));
+	sha_256_close(&sha);
+
+	return memcmp(hash, f.integrityHash, sizeof(hash)) == 0;
+}
+
 static bool lz4_compress_blocks(const uint8_t* inData,
                                 const std::vector<uint64_t>& batchOffsets,
                                 const std::vector<uint32_t>& batchSizes,
@@ -203,6 +341,7 @@ static bool lz4_compress_blocks(const uint8_t* inData,
                                 uint64_t count,
                                 int level,
                                 int nth,
+                                bool verify,
                                 std::vector<std::vector<uint8_t>>& enc)
 {
 	std::atomic<uint64_t> idx{0};
@@ -257,12 +396,15 @@ static bool lz4_compress_blocks(const uint8_t* inData,
 				o.assign(plain, plain + BS);
 				continue;
 			}
-			if (LZ4_decompress_safe((const char*)tmp.data(), (char*)back.data(), n, (int)BS) != (int)BS ||
-			    memcmp(back.data(), plain, BS) != 0)
+			if (verify)
 			{
-				fprintf(stderr, "LZ4 round-trip verification failed\n");
-				bad = true;
-				break;
+				if (LZ4_decompress_safe((const char*)tmp.data(), (char*)back.data(), n, (int)BS) != (int)BS ||
+				    memcmp(back.data(), plain, BS) != 0)
+				{
+					fprintf(stderr, "LZ4 round-trip verification failed\n");
+					bad = true;
+					break;
+				}
 			}
 			o.assign(tmp.begin(), tmp.begin() + n);
 		}
@@ -331,10 +473,16 @@ static bool write_offset_records_and_footer(WinOutWriter& out,
 	return out.finish();
 }
 
-static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, int level, int nth)
+struct ConvertOptions
+{
+	bool verify = true; // input integrity check + per-block round-trip verification
+};
+
+static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, int level, int nth,
+                       const ConvertOptions& opts)
 {
 	HANDLE ih = CreateFileW(inPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+	                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 	if (ih == INVALID_HANDLE_VALUE)
 	{
 		print_win_err("cannot open input", inPath, GetLastError());
@@ -430,6 +578,24 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		}
 	}
 
+	if (opts.verify)
+	{
+		auto tv0 = std::chrono::steady_clock::now();
+		if (!verify_zar_integrity(ih, f, fsize))
+		{
+			fprintf(stderr, "input integrity check FAILED: SHA-256 mismatch (corrupt .zar?)\n");
+			CloseHandle(ih);
+			return 1;
+		}
+		double tv = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+		printf("input integrity verified in %.1f s\n", tv);
+		fflush(stdout);
+	}
+	else
+	{
+		fprintf(stderr, "warning: input integrity verification skipped (--no-verify)\n");
+	}
+
 	printf("%s: %.2f GB, %llu blocks (%.2f GB raw), %zu offset records, LZ4-HC level %d, %d threads\n",
 	       wide_to_utf8(inPath).c_str(), fsize / 1e9, (unsigned long long)nblk,
 	       nblk * (double)BS / 1e9, nrec, level, nth);
@@ -446,29 +612,29 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	uint64_t rawBlocks = 0;
 	auto t0 = std::chrono::steady_clock::now();
 
-	auto readBatch = [&](uint64_t b0) -> std::vector<uint8_t>
+	// Batch reader: worker thread prefetches batches into a 2-slot ring while the
+	// main thread compresses and writes. No per-batch allocation.
+	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
 	{
-		std::vector<uint8_t> v;
-		if (b0 >= nblk)
-			return v;
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
 		uint64_t a = ioff[b0];
 		uint64_t e = ioff[b1 - 1] + isz[b1 - 1];
-		v.resize((size_t)(e - a));
-		if (!pread_all(ih, v.data(), v.size(), f.sectionCompressedData.offset + a))
-			v.clear();
-		return v;
+		size_t bytes = (size_t)(e - a);
+		if (bytes > cap)
+			return false;
+		return pread_all(ih, dst, bytes, f.sectionCompressedData.offset + a);
 	};
+	BatchReader reader(readBatchFn, (size_t)BATCH, (size_t)BATCH * BS, 2, nblk);
 
-	auto next = std::async(std::launch::async, readBatch, 0);
 	std::vector<std::vector<uint8_t>> enc(BATCH);
 	std::vector<uint64_t> batchOffsets(BATCH);
 	std::vector<uint32_t> batchSizes(BATCH);
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
-		std::vector<uint8_t> in = next.get();
-		if (in.empty())
+		uint64_t batchIdx = b0 / BATCH;
+		const uint8_t* in = reader.get(batchIdx);
+		if (!in)
 		{
 			fprintf(stderr, "read failed at block %llu\n", (unsigned long long)b0);
 			out.abort_and_delete();
@@ -476,21 +642,21 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 			return 1;
 		}
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
-		next = std::async(std::launch::async, readBatch, b0 + BATCH);
 		uint64_t cnt = b1 - b0;
 		for (uint64_t i = 0; i < cnt; i++)
 		{
 			batchOffsets[i] = ioff[b0 + i] - ioff[b0];
 			batchSizes[i] = isz[b0 + i];
 		}
-		if (!lz4_compress_blocks(in.data(), batchOffsets, batchSizes, true, cnt, level, nth, enc))
+		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, true, cnt, level, nth, opts.verify, enc))
 		{
-			if (next.valid())
-				next.wait();
+			reader.release(batchIdx);
 			out.abort_and_delete();
 			CloseHandle(ih);
 			return 1;
 		}
+		// Compression has copied everything it needs out of `in`; the slot can be refilled.
+		reader.release(batchIdx);
 		for (uint64_t i = 0; i < cnt; i++)
 		{
 			auto& o = enc[i];
@@ -499,24 +665,17 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 				rawBlocks++;
 			if (!out.write_hashed(o.data(), o.size()))
 			{
-				if (next.valid())
-					next.wait();
 				out.abort_and_delete();
 				CloseHandle(ih);
 				return 1;
 			}
 		}
 		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		if ((b0 / BATCH) % 16 == 0 || b1 == nblk)
-		{
-			printf("  %5.1f%%  in %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
-			       100.0 * b1 / nblk, (ioff[b1 - 1] + isz[b1 - 1]) / 1e9, out.opos / 1e9,
-			       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
-			fflush(stdout);
-		}
+		printf("  %5.1f%%  in %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
+		       100.0 * b1 / nblk, (ioff[b1 - 1] + isz[b1 - 1]) / 1e9, out.opos / 1e9,
+		       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
+		fflush(stdout);
 	}
-	if (next.valid())
-		next.get();
 
 	Footer nf = f;
 	auto copySections = [&](Footer& dstFooter) -> bool
@@ -547,8 +706,10 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		return 1;
 	}
 	CloseHandle(ih);
-	printf("done: %.2f GB -> %.2f GB (%.1f%% of zstd), %llu blocks stored raw\n",
-	       fsize / 1e9, out.opos / 1e9, 100.0 * out.opos / fsize, (unsigned long long)rawBlocks);
+	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	printf("done: %.2f GB -> %.2f GB (%.1f%% of zstd), %llu blocks stored raw, %.0f s total (%.0f MB/s raw)\n",
+	       fsize / 1e9, out.opos / 1e9, 100.0 * out.opos / fsize, (unsigned long long)rawBlocks,
+	       total, nblk * (double)BS / 1e6 / std::max(total, 1e-6));
 	return 0;
 }
 
@@ -656,18 +817,22 @@ static std::string u8_to_std_string(const std::u8string& s)
 	return std::string(reinterpret_cast<const char*>(s.data()), s.size());
 }
 
-static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int level, int nth)
+static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int level, int nth,
+                    const ConvertOptions& opts)
 {
 	fs::path inDir(inDirW);
 	TreeBuilder tb;
 	std::error_code ec;
+	size_t scanSkips = 0;
 	for (auto it = fs::recursive_directory_iterator(inDir, fs::directory_options::skip_permission_denied, ec);
 	     it != fs::recursive_directory_iterator(); it.increment(ec))
 	{
 		if (ec)
 		{
-			fprintf(stderr, "directory scan error: %s\n", ec.message().c_str());
-			return 1;
+			// skip_permission_denied is set, so errors here mean "skip this entry"
+			// (e.g. an inaccessible subdirectory) rather than a fatal failure.
+			scanSkips++;
+			continue;
 		}
 		if (it->is_symlink())
 			continue;
@@ -701,6 +866,8 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 			}
 		}
 	}
+	if (scanSkips > 0)
+		fprintf(stderr, "note: skipped %zu inaccessible entries during scan\n", scanSkips);
 
 	uint64_t nblk = tb.totalBytes == 0 ? 1 : (tb.totalBytes + BS - 1) / BS;
 	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
@@ -774,24 +941,23 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		}
 	} stream{tb.files};
 
-	auto readBatch = [&](uint64_t b0) -> std::vector<uint8_t>
+	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
 	{
-		std::vector<uint8_t> v;
-		if (b0 >= nblk)
-			return v;
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
 		size_t bytes = (size_t)((b1 - b0) * BS);
-		v.resize(bytes);
-		if (!stream.read_into(v.data(), bytes))
-			v.clear();
-		return v;
+		if (bytes > cap)
+			return false;
+		return stream.read_into(dst, bytes);
 	};
 
 	std::vector<uint32_t> osz(nblk);
 	uint64_t rawBlocks = 0;
 	auto t0 = std::chrono::steady_clock::now();
 
-	auto next = std::async(std::launch::async, readBatch, 0);
+	// Batch reader: worker thread prefetches batches into a 2-slot ring while the
+	// main thread compresses and writes. No per-batch allocation.
+	BatchReader reader(readBatchFn, (size_t)BATCH, (size_t)BATCH * BS, 2, nblk);
+
 	std::vector<std::vector<uint8_t>> enc(BATCH);
 	std::vector<uint64_t> batchOffsets(BATCH);
 	std::vector<uint32_t> batchSizes(BATCH, (uint32_t)BS);
@@ -800,22 +966,23 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
-		std::vector<uint8_t> in = next.get();
-		if (in.empty())
+		uint64_t batchIdx = b0 / BATCH;
+		const uint8_t* in = reader.get(batchIdx);
+		if (!in)
 		{
 			out.abort_and_delete();
 			return 1;
 		}
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
-		next = std::async(std::launch::async, readBatch, b0 + BATCH);
 		uint64_t cnt = b1 - b0;
-		if (!lz4_compress_blocks(in.data(), batchOffsets, batchSizes, false, cnt, level, nth, enc))
+		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, false, cnt, level, nth, opts.verify, enc))
 		{
-			if (next.valid())
-				next.wait();
+			reader.release(batchIdx);
 			out.abort_and_delete();
 			return 1;
 		}
+		// Compression has copied everything it needs out of `in`; the slot can be refilled.
+		reader.release(batchIdx);
 		for (uint64_t i = 0; i < cnt; i++)
 		{
 			auto& o = enc[i];
@@ -824,24 +991,17 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 				rawBlocks++;
 			if (!out.write_hashed(o.data(), o.size()))
 			{
-				if (next.valid())
-					next.wait();
 				out.abort_and_delete();
 				return 1;
 			}
 		}
 		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		if ((b0 / BATCH) % 16 == 0 || b1 == nblk)
-		{
-			uint64_t rawDone = std::min(b1 * BS, tb.totalBytes);
-			printf("  %5.1f%%  raw %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
-			       100.0 * b1 / nblk, rawDone / 1e9, out.opos / 1e9,
-			       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
-			fflush(stdout);
-		}
+		uint64_t rawDone = std::min(b1 * BS, tb.totalBytes);
+		printf("  %5.1f%%  raw %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
+		       100.0 * b1 / nblk, rawDone / 1e9, out.opos / 1e9,
+		       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
+		fflush(stdout);
 	}
-	if (next.valid())
-		next.get();
 
 	if (stream.bytesReadTotal != tb.totalBytes)
 	{
@@ -863,7 +1023,12 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 			nameOffsets[i] = curNameOff;
 			std::string_view name = tb.nodeNames[i];
 			if (name.size() > 0x7FFF)
-				name = name.substr(0, 0x7FFF);
+			{
+				// Truncating would silently corrupt the archive's tree; refuse instead.
+				fprintf(stderr, "node name too long (%zu chars, max %d): %.*s\n",
+				        name.size(), 0x7FFF, (int)std::min<size_t>(name.size(), 120), name.data());
+				return false;
+			}
 			if (name.size() >= 0x80)
 			{
 				uint8_t hdr[2] = {(uint8_t)((name.size() & 0x7F) | 0x80), (uint8_t)(name.size() >> 7)};
@@ -997,32 +1162,83 @@ int main()
 	int defaultThreads = (int)std::thread::hardware_concurrency();
 	if (defaultThreads <= 0)
 		defaultThreads = 8;
-	if (wargc < 2)
-	{
-		fprintf(stderr,
-		        "usage: %s <in.zar | game_folder> [out.lz4.zar] [hc_level=6] [threads=%d]\n"
-		        "Tip: you can also drag and drop a .zar file or game folder onto kyl4conv.exe.\n",
-		        wide_to_utf8(wargv[0]).c_str(), defaultThreads);
-		LocalFree(wargv);
-		pauseIfOwnConsole();
-		return 2;
-	}
 
-	std::wstring inPath = wargv[1];
-	std::wstring outPath;
+	// Collect positional args; recognize flags and key=value options anywhere.
+	std::vector<std::wstring> pos;
+	ConvertOptions opts;
+	bool showHelp = false;
 	int level = 6;
 	int nth = defaultThreads;
-	bool autoOut = (wargc == 2);
+	bool levelSet = false, nthSet = false;
+	for (int i = 1; i < wargc; i++)
+	{
+		std::wstring a = wargv[i];
+		if (a == L"--help" || a == L"-h" || a == L"/?")
+			showHelp = true;
+		else if (a == L"--no-verify")
+			opts.verify = false;
+		else if (a.size() >= 10 && _wcsnicmp(a.c_str(), L"hc_level=", 9) == 0)
+		{
+			level = _wtoi(a.c_str() + 9);
+			levelSet = true;
+		}
+		else if (a.size() >= 9 && _wcsnicmp(a.c_str(), L"threads=", 8) == 0)
+		{
+			std::wstring v = a.c_str() + 8;
+			if (v == L"auto" || v == L"default")
+				nth = defaultThreads;
+			else
+				nth = _wtoi(v.c_str());
+			nthSet = true;
+		}
+		else
+			pos.push_back(a);
+	}
+	if (showHelp || pos.empty())
+	{
+		fprintf(showHelp ? stdout : stderr,
+		        "usage: %s <in.zar | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
+		        "options:\n"
+		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
+		        "  threads=N|auto  worker threads for compression (default: all %d hardware threads)\n"
+		        "  --no-verify     skip input integrity verification and per-block round-trip checks\n"
+		        "  --help, -h, /?  show this help\n"
+		        "Tip: you can also drag and drop a .zar file or game folder onto kyl4conv.exe.\n",
+		        wide_to_utf8(wargv[0]).c_str(), (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
+		LocalFree(wargv);
+		if (!showHelp)
+			pauseIfOwnConsole();
+		return showHelp ? 0 : 2;
+	}
+
+	std::wstring inPath = pos[0];
+	std::wstring outPath;
+	bool autoOut = (pos.size() == 1);
 	if (!autoOut)
 	{
-		outPath = wargv[2];
-		level = wargc > 3 ? _wtoi(wargv[3]) : 6;
-		nth = wargc > 4 ? _wtoi(wargv[4]) : defaultThreads;
+		outPath = pos[1];
+		// Positional fallback (legacy usage): <in> <out> [level] [threads]
+		if (!levelSet && pos.size() > 2)
+			level = _wtoi(pos[2].c_str());
+		if (!nthSet && pos.size() > 3)
+			nth = _wtoi(pos[3].c_str());
 	}
 	LocalFree(wargv);
 
+	if (levelSet && (level < (int)LZ4HC_CLEVEL_MIN || level > (int)LZ4HC_CLEVEL_MAX))
+	{
+		fprintf(stderr, "hc_level %d out of range (%d..%d)\n", level, (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX);
+		pauseIfOwnConsole();
+		return 2;
+	}
+	if (nthSet && nth < 1)
+	{
+		fprintf(stderr, "threads must be >= 1 (or 'auto')\n");
+		pauseIfOwnConsole();
+		return 2;
+	}
 	level = std::clamp(level, (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX);
-	nth = std::max(1, nth);
+	nth = std::max(1, std::min(nth, (int)std::thread::hardware_concurrency() * 2));
 
 	std::error_code ec;
 	bool isDir = fs::is_directory(inPath, ec);
@@ -1059,8 +1275,8 @@ int main()
 		return 1;
 	}
 
-	int rc = isDir ? pack_dir(inPath, outPath, level, nth)
-	               : convert_zar(inPath, outPath, level, nth);
+	int rc = isDir ? pack_dir(inPath, outPath, level, nth, opts)
+	               : convert_zar(inPath, outPath, level, nth, opts);
 	pauseIfOwnConsole();
 	return rc;
 }

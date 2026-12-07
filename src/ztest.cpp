@@ -2,20 +2,27 @@
 // Supports:
 //   kyl4-ztest <a.zar> <b.zar> [path1 path2 ...]   (compares listed files, or all files if none given)
 //   kyl4-ztest --verify-dir <folder> <archive.zar>   (verifies every file on disk matches archive)
+//
+// Both archives are integrity-verified (SHA-256 footer hash) before comparison, so a
+// corrupt archive is reported as such instead of silently producing mismatches.
 
 #include "zarchive/zarchivereader.h"
+
+#include "sha_256.h"
 
 #include <windows.h>
 #include <shellapi.h>
 
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
+using namespace _ZARCHIVE;
 
 static std::string wide_to_utf8(std::wstring_view w)
 {
@@ -27,6 +34,61 @@ static std::string wide_to_utf8(std::wstring_view w)
 	std::string out((size_t)len, '\0');
 	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
 	return out;
+}
+
+// Read a ZArchive's footer and verify its SHA-256 integrity hash, replicating the
+// scheme used by ZArchiveWriter: the writer hashes every byte it outputs from offset 0
+// (compressed data, padding, offset records, name table, file tree, metadata sections),
+// then hashes the serialized footer with integrityHash zeroed and closes. So the
+// verified range is [0, fsize - sizeof(Footer)) plus the zeroed-hash footer.
+// Returns true if the footer is valid and the hash matches.
+static bool verify_archive_integrity(const fs::path& path, Footer& footerOut)
+{
+	std::ifstream f(path, std::ios::binary | std::ios::ate);
+	if (!f.is_open())
+		return false;
+	uint64_t fsize = (uint64_t)f.tellg();
+	if (fsize < sizeof(Footer))
+		return false;
+	f.seekg((std::streamoff)(fsize - sizeof(Footer)), std::ios::beg);
+	Footer f2{};
+	f.read(reinterpret_cast<char*>(&f2), sizeof(f2));
+	if (!f)
+		return false;
+	Footer::Deserialize(&f2, &f2);
+	if (f2.magic != Footer::kMagic || f2.totalSize != fsize)
+		return false;
+
+	Sha_256 sha{};
+	uint8_t hash[SIZE_OF_SHA_256_HASH]{};
+	sha_256_init(&sha, hash);
+
+	// Hash everything before the footer.
+	uint64_t footerOff = fsize - sizeof(Footer);
+	std::vector<uint8_t> chunk(std::min<uint64_t>(footerOff, 16u * 1024u * 1024u));
+	for (uint64_t off = 0; off < footerOff; off += chunk.size())
+	{
+		size_t n = (size_t)std::min<uint64_t>(chunk.size(), footerOff - off);
+		f.seekg((std::streamoff)off, std::ios::beg);
+		f.read(reinterpret_cast<char*>(chunk.data()), (std::streamsize)n);
+		if (f.gcount() != (std::streamsize)n)
+			return false;
+		sha_256_write(&sha, chunk.data(), n);
+	}
+
+	// Hash footer with zeroed integrity hash.
+	Footer fz = f2;
+	memset(fz.integrityHash, 0, sizeof(fz.integrityHash));
+	Footer tmp{};
+	Footer::Serialize(&fz, &tmp);
+	sha_256_write(&sha, &tmp, sizeof(tmp));
+	sha_256_close(&sha);
+
+	if (memcmp(hash, f2.integrityHash, sizeof(hash)) != 0)
+		return false;
+
+	footerOut = f2;
+	return true;
 }
 
 static uint64_t fnv1a_update(uint64_t x, const uint8_t* data, size_t n)
@@ -134,6 +196,13 @@ int main()
 		fs::path zarPath(wargv[3]);
 		LocalFree(wargv);
 
+		Footer footer{};
+		if (!verify_archive_integrity(zarPath, footer))
+		{
+			printf("integrity check failed or invalid archive: %s\n", wide_to_utf8(zarPath.wstring()).c_str());
+			return 1;
+		}
+
 		ZArchiveReader* r = ZArchiveReader::OpenFromFile(zarPath);
 		if (!r)
 		{
@@ -146,14 +215,27 @@ int main()
 
 		int bad = 0;
 		size_t diskCount = 0;
+		size_t scanSkips = 0;
 		std::error_code ec;
 		for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
 		     it != fs::recursive_directory_iterator(); it.increment(ec))
 		{
+			if (ec)
+			{
+				// skip_permission_denied is set: errors mean "skip this entry".
+				scanSkips++;
+				continue;
+			}
 			if (it->is_symlink() || !it->is_regular_file())
 				continue;
 			diskCount++;
 			fs::path rel = fs::relative(it->path(), dir, ec);
+			if (ec)
+			{
+				fprintf(stderr, "relative path error: %s\n", ec.message().c_str());
+				delete r;
+				return 1;
+			}
 			auto u8 = rel.generic_u8string();
 			std::string relStr(reinterpret_cast<const char*>(u8.data()), u8.size());
 			uint64_t sd = 0, sz = 0;
@@ -163,11 +245,16 @@ int main()
 			bool match = okd && okz && sd == sz && hd == hz;
 			if (!match)
 			{
-				printf("%-60s %12llu %016llx %016llx MISMATCH\n",
-				       relStr.c_str(), (unsigned long long)sd, (unsigned long long)hd, (unsigned long long)hz);
+				const char* reason = !okz ? "missing-or-unreadable-in-archive"
+				                     : (!okd ? "disk-read-error"
+				                             : (sd != sz ? "size-mismatch" : "hash-mismatch"));
+				printf("%-60s %12llu %016llx %016llx MISMATCH (%s)\n",
+				       relStr.c_str(), (unsigned long long)sd, (unsigned long long)hd, (unsigned long long)hz, reason);
 				bad++;
 			}
 		}
+		if (scanSkips > 0)
+			fprintf(stderr, "note: skipped %zu inaccessible entries during scan\n", scanSkips);
 		if (diskCount != zarFiles.size())
 		{
 			printf("file count mismatch: disk=%zu archive=%zu\n", diskCount, zarFiles.size());
@@ -186,11 +273,24 @@ int main()
 		files.push_back(wide_to_utf8(wargv[i]));
 	LocalFree(wargv);
 
+	Footer fa{}, fb{};
+	bool okA = verify_archive_integrity(pathA, fa);
+	bool okB = verify_archive_integrity(pathB, fb);
+	if (!okA || !okB)
+	{
+		printf("integrity check failed: %s%s%s\n",
+		       okA ? "" : wide_to_utf8(pathA.wstring()).c_str(),
+		       (okA && !okB) ? " and " : "",
+		       okB ? "" : wide_to_utf8(pathB.wstring()).c_str());
+		return 1;
+	}
+
 	ZArchiveReader* a = ZArchiveReader::OpenFromFile(pathA);
 	ZArchiveReader* b = ZArchiveReader::OpenFromFile(pathB);
 	if (!a || !b)
 	{
-		printf("open failed: %s %s\n", a ? "" : wide_to_utf8(pathA.wstring()).c_str(),
+		printf("open failed: %s%s%s\n", a ? "" : wide_to_utf8(pathA.wstring()).c_str(),
+		       (a && !b) ? " and " : "",
 		       b ? "" : wide_to_utf8(pathB.wstring()).c_str());
 		delete a;
 		delete b;
@@ -201,12 +301,12 @@ int main()
 	{
 		ZArchiveNodeHandle ra = a->LookUp("", false, true);
 		ZArchiveNodeHandle rb = b->LookUp("", false, true);
-		std::vector<std::string> fb;
+		std::vector<std::string> fb2;
 		collect_zar_files(a, ra, "", files);
-		collect_zar_files(b, rb, "", fb);
-		if (files.size() != fb.size())
+		collect_zar_files(b, rb, "", fb2);
+		if (files.size() != fb2.size())
 		{
-			printf("file count mismatch: a=%zu b=%zu\n", files.size(), fb.size());
+			printf("file count mismatch: a=%zu b=%zu\n", files.size(), fb2.size());
 			delete a;
 			delete b;
 			return 1;

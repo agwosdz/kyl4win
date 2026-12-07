@@ -65,6 +65,7 @@ if(WIN32)
 endif()
 
 add_executable(kyl4-ztest "${CMAKE_CURRENT_SOURCE_DIR}/src/ztest.cpp")
+target_include_directories(kyl4-ztest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src")
 target_link_libraries(kyl4-ztest PRIVATE zarchive)
 if(WIN32)
 	target_link_libraries(kyl4-ztest PRIVATE shell32)
