@@ -15,6 +15,7 @@
 #include <cstdint>
 #include "zarchive/zarchivecommon.h"
 #include "sha_256.h"
+#include "status.h"
 #include <lz4.h>
 #include <lz4hc.h>
 #include <zstd.h>
@@ -580,26 +581,33 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 
 	if (opts.verify)
 	{
+		status::phase("Verifying input integrity (SHA-256)...");
 		auto tv0 = std::chrono::steady_clock::now();
 		if (!verify_zar_integrity(ih, f, fsize))
 		{
-			fprintf(stderr, "input integrity check FAILED: SHA-256 mismatch (corrupt .zar?)\n");
+			status::fail("Input integrity check failed: SHA-256 mismatch (corrupt .zar?)");
 			CloseHandle(ih);
 			return 1;
 		}
 		double tv = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
-		printf("input integrity verified in %.1f s\n", tv);
-		fflush(stdout);
+		char buf[128];
+		snprintf(buf, sizeof(buf), "Input integrity verified (%.1f s)", tv);
+		status::ok(buf);
 	}
 	else
 	{
-		fprintf(stderr, "warning: input integrity verification skipped (--no-verify)\n");
+		status::warn("Input integrity verification skipped (--no-verify)");
 	}
 
-	printf("%s: %.2f GB, %llu blocks (%.2f GB raw), %zu offset records, LZ4-HC level %d, %d threads\n",
-	       wide_to_utf8(inPath).c_str(), fsize / 1e9, (unsigned long long)nblk,
-	       nblk * (double)BS / 1e9, nrec, level, nth);
-	fflush(stdout);
+	{
+		char info[256];
+		snprintf(info, sizeof(info),
+		         "%s: %s, %llu blocks (%s raw), %zu offset records, LZ4-HC level %d, %d threads",
+		         wide_to_utf8(inPath).c_str(), status::fmt_gb((double)fsize).c_str(),
+		         (unsigned long long)nblk,
+		         status::fmt_gb(nblk * (double)BS).c_str(), nrec, level, nth);
+		status::phase(info);
+	}
 
 	WinOutWriter out;
 	if (!out.open(outPath))
@@ -630,13 +638,18 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	std::vector<uint64_t> batchOffsets(BATCH);
 	std::vector<uint32_t> batchSizes(BATCH);
 
+	// Progress is measured in uncompressed (raw) bytes processed.
+	double totalRaw = nblk * (double)BS;
+	status::ProgressBar bar("Converting", totalRaw);
+
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
 		uint64_t batchIdx = b0 / BATCH;
 		const uint8_t* in = reader.get(batchIdx);
 		if (!in)
 		{
-			fprintf(stderr, "read failed at block %llu\n", (unsigned long long)b0);
+			bar.cancel();
+			status::fail("Read failed during conversion");
 			out.abort_and_delete();
 			CloseHandle(ih);
 			return 1;
@@ -650,7 +663,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		}
 		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, true, cnt, level, nth, opts.verify, enc))
 		{
-			reader.release(batchIdx);
+			bar.cancel();
 			out.abort_and_delete();
 			CloseHandle(ih);
 			return 1;
@@ -665,16 +678,13 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 				rawBlocks++;
 			if (!out.write_hashed(o.data(), o.size()))
 			{
+				bar.cancel();
 				out.abort_and_delete();
 				CloseHandle(ih);
 				return 1;
 			}
 		}
-		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		printf("  %5.1f%%  in %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
-		       100.0 * b1 / nblk, (ioff[b1 - 1] + isz[b1 - 1]) / 1e9, out.opos / 1e9,
-		       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
-		fflush(stdout);
+		bar.update(b1 * (double)BS);
 	}
 
 	Footer nf = f;
@@ -699,17 +709,27 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		       copySec(f.sectionMetaData, dstFooter.sectionMetaData);
 	};
 
+	status::phase("Writing offset records and footer...");
 	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, copySections))
 	{
+		bar.cancel();
 		out.abort_and_delete();
 		CloseHandle(ih);
 		return 1;
 	}
+	bar.finish("");
 	CloseHandle(ih);
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-	printf("done: %.2f GB -> %.2f GB (%.1f%% of zstd), %llu blocks stored raw, %.0f s total (%.0f MB/s raw)\n",
-	       fsize / 1e9, out.opos / 1e9, 100.0 * out.opos / fsize, (unsigned long long)rawBlocks,
-	       total, nblk * (double)BS / 1e6 / std::max(total, 1e-6));
+	{
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "Done: %s -> %s (%.1f%% of zstd), %llu blocks stored raw, %s total (%s)",
+		         status::fmt_gb((double)fsize).c_str(), status::fmt_gb((double)out.opos).c_str(),
+		         100.0 * out.opos / fsize, (unsigned long long)rawBlocks,
+		         status::fmt_duration(total).c_str(),
+		         status::fmt_rate(nblk * (double)BS / std::max(total, 1e-6)).c_str());
+		status::ok(buf);
+	}
 	return 0;
 }
 
@@ -839,7 +859,7 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		fs::path rel = fs::relative(it->path(), inDir, ec);
 		if (ec)
 		{
-			fprintf(stderr, "relative path error: %s\n", ec.message().c_str());
+			status::fail("Relative path error: " + ec.message());
 			return 1;
 		}
 		std::string relUtf8 = u8_to_std_string(rel.generic_u8string());
@@ -847,7 +867,7 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		{
 			if (!tb.add_dir(relUtf8))
 			{
-				fprintf(stderr, "failed to register directory: %s\n", relUtf8.c_str());
+				status::fail("Failed to register directory: " + relUtf8);
 				return 1;
 			}
 		}
@@ -856,26 +876,33 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 			uint64_t sz = (uint64_t)it->file_size(ec);
 			if (ec)
 			{
-				fprintf(stderr, "cannot stat file: %s\n", relUtf8.c_str());
+				status::fail("Cannot stat file: " + relUtf8);
 				return 1;
 			}
 			if (!tb.add_file(relUtf8, it->path(), sz))
 			{
-				fprintf(stderr, "failed to register file: %s\n", relUtf8.c_str());
+				status::fail("Failed to register file: " + relUtf8);
 				return 1;
 			}
 		}
 	}
 	if (scanSkips > 0)
-		fprintf(stderr, "note: skipped %zu inaccessible entries during scan\n", scanSkips);
+	{
+		char buf[128];
+		snprintf(buf, sizeof(buf), "Skipped %zu inaccessible entries during scan", scanSkips);
+		status::warn(buf);
+	}
 
 	uint64_t nblk = tb.totalBytes == 0 ? 1 : (tb.totalBytes + BS - 1) / BS;
 	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
 
-	printf("%s: %zu files, %.2f GB raw, %llu blocks, LZ4-HC level %d, %d threads\n",
-	       wide_to_utf8(inDirW).c_str(), tb.files.size(), tb.totalBytes / 1e9,
-	       (unsigned long long)nblk, level, nth);
-	fflush(stdout);
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "%s: %zu files, %s raw, %llu blocks, LZ4-HC level %d, %d threads",
+		         wide_to_utf8(inDirW).c_str(), tb.files.size(),
+		         status::fmt_gb((double)tb.totalBytes).c_str(), (unsigned long long)nblk, level, nth);
+		status::phase(info);
+	}
 
 	WinOutWriter out;
 	if (!out.open(outPath))
@@ -964,12 +991,17 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 	for (uint64_t i = 0; i < BATCH; i++)
 		batchOffsets[i] = i * BS;
 
+	// Progress is measured in uncompressed (raw) bytes processed.
+	status::ProgressBar bar("Packing", (double)tb.totalBytes);
+
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
 		uint64_t batchIdx = b0 / BATCH;
 		const uint8_t* in = reader.get(batchIdx);
 		if (!in)
 		{
+			bar.cancel();
+			status::fail("Read failed while packing");
 			out.abort_and_delete();
 			return 1;
 		}
@@ -977,7 +1009,7 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		uint64_t cnt = b1 - b0;
 		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, false, cnt, level, nth, opts.verify, enc))
 		{
-			reader.release(batchIdx);
+			bar.cancel();
 			out.abort_and_delete();
 			return 1;
 		}
@@ -991,22 +1023,21 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 				rawBlocks++;
 			if (!out.write_hashed(o.data(), o.size()))
 			{
+				bar.cancel();
 				out.abort_and_delete();
 				return 1;
 			}
 		}
-		double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		uint64_t rawDone = std::min(b1 * BS, tb.totalBytes);
-		printf("  %5.1f%%  raw %.2f GB  out %.2f GB  %.0f MB/s raw  %.0f s\n",
-		       100.0 * b1 / nblk, rawDone / 1e9, out.opos / 1e9,
-		       b1 * (double)BS / 1e6 / std::max(s, 1e-6), s);
-		fflush(stdout);
+		bar.update(std::min(b1 * BS, tb.totalBytes));
 	}
 
 	if (stream.bytesReadTotal != tb.totalBytes)
 	{
-		fprintf(stderr, "input size changed while reading (%llu vs %llu)\n",
-		        (unsigned long long)stream.bytesReadTotal, (unsigned long long)tb.totalBytes);
+		bar.cancel();
+		char buf[192];
+		snprintf(buf, sizeof(buf), "Input size changed while reading (%llu vs %llu bytes)",
+		         (unsigned long long)stream.bytesReadTotal, (unsigned long long)tb.totalBytes);
+		status::fail(buf);
 		out.abort_and_delete();
 		return 1;
 	}
@@ -1106,14 +1137,25 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		return true;
 	};
 
+	status::phase("Writing name table, file tree and footer...");
 	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, writeTreeAndNames))
 	{
+		bar.cancel();
 		out.abort_and_delete();
 		return 1;
 	}
+	bar.finish("");
+	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = tb.totalBytes ? (100.0 * out.opos / tb.totalBytes) : 0.0;
-	printf("done: %.2f GB raw -> %.2f GB KYL4 (%.1f%%), %llu blocks stored raw\n",
-	       tb.totalBytes / 1e9, out.opos / 1e9, pct, (unsigned long long)rawBlocks);
+	{
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+		         status::fmt_gb((double)tb.totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+		         status::fmt_rate(tb.totalBytes / std::max(total, 1e-6)).c_str());
+		status::ok(buf);
+	}
 	return 0;
 }
 
@@ -1138,6 +1180,7 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 int main()
 {
 	SetConsoleOutputCP(CP_UTF8);
+	status::init();
 	DWORD pids[2]{};
 	bool ownConsole = (GetConsoleProcessList(pids, 2) == 1);
 	auto pauseIfOwnConsole = [&]()
