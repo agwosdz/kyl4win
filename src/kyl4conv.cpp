@@ -16,6 +16,7 @@
 #include "zarchive/zarchivecommon.h"
 #include "sha_256.h"
 #include "status.h"
+#include "exfat.h"
 #include <lz4.h>
 #include <lz4hc.h>
 #include <zstd.h>
@@ -1159,7 +1160,343 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 	return 0;
 }
 
-static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir)
+// --- exFAT image -> KYL4 .lz4.zar packer --------------------------------------
+//
+// Reads an exFAT image with the minimal reader in exfat.h and streams every file
+// through the same LZ4-HC/KYL4 pipeline as pack_dir. No intermediate extraction:
+// files are read block-by-block from the image's cluster chains on demand.
+
+// Detect an exFAT image by its on-disk identifier ("EXFAT   " at offset 3).
+static bool is_exfat_image(const std::wstring& path)
+{
+	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+	                       FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	uint8_t buf[16];
+	DWORD got = 0;
+	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
+	CloseHandle(h);
+	return ok && got >= 11 && memcmp(buf + 3, "EXFAT   ", 8) == 0;
+}
+
+// Recursively enumerate an exFAT image into a flat list of (path, size) plus the
+// archive tree structure, mirroring pack_dir's TreeBuilder. Returns false on error.
+static bool enumerate_exfat(exfat::Reader& r, const std::string& prefix, TreeBuilder& tb,
+                            std::vector<std::pair<std::string, exfat::FileHandle>>& files,
+                            std::string* err)
+{
+	std::vector<exfat::DirectoryEntry> entries;
+	if (!r.ListDirectory(prefix, entries, err))
+		return false;
+	for (const auto& e : entries)
+	{
+		std::string full = prefix.empty() ? e.name : prefix + "/" + e.name;
+		if (e.isDirectory)
+		{
+			if (!tb.add_dir(full))
+			{
+				if (err) *err = "failed to register directory: " + full;
+				return false;
+			}
+			if (!enumerate_exfat(r, full, tb, files, err))
+				return false;
+		}
+		else
+		{
+			exfat::FileHandle fh;
+			if (!r.OpenFile(full, &fh, err))
+				return false;
+			if (!tb.add_file(full, fs::path(), e.size))
+			{
+				if (err) *err = "failed to register file: " + full;
+				return false;
+			}
+			files.push_back({full, std::move(fh)});
+		}
+	}
+	return true;
+}
+
+static int pack_exfat(const std::wstring& inPathW, const std::wstring& outPath, int level, int nth,
+                      const ConvertOptions& opts)
+{
+	exfat::Reader reader;
+	std::string err;
+	status::phase("Opening exFAT image...");
+	if (!reader.Open(inPathW, &err))
+	{
+		status::fail("Cannot open exFAT image: " + err);
+		return 1;
+	}
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "exFAT image: %u B/sector, %u clusters, cluster size %llu B",
+		         reader.boot().bytesPerSector(), reader.boot().clusterCount,
+		         (unsigned long long)reader.boot().clusterSize());
+		status::phase(info);
+	}
+
+	// Enumerate the whole image into the tree + a flat file list.
+	TreeBuilder tb;
+	std::vector<std::pair<std::string, exfat::FileHandle>> files;
+	status::phase("Scanning exFAT image...");
+	if (!enumerate_exfat(reader, "", tb, files, &err))
+	{
+		status::fail("exFAT scan failed: " + err);
+		return 1;
+	}
+
+	uint64_t totalBytes = tb.totalBytes;
+	uint64_t nblk = totalBytes == 0 ? 1 : (totalBytes + BS - 1) / BS;
+	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
+
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "%s: %zu files, %s raw, %llu blocks, LZ4-HC level %d, %d threads",
+		         wide_to_utf8(inPathW).c_str(), files.size(),
+		         status::fmt_gb((double)totalBytes).c_str(), (unsigned long long)nblk, level, nth);
+		status::phase(info);
+	}
+
+	WinOutWriter out;
+	if (!out.open(outPath))
+		return 1;
+
+	// Stream state: reads file bytes sequentially from the exFAT image.
+	struct ExfatStream
+	{
+		const std::vector<std::pair<std::string, exfat::FileHandle>>& files;
+		exfat::Reader& reader;
+		size_t fileIdx = 0;
+		uint64_t bytesReadTotal = 0;
+
+		bool read_into(uint8_t* dst, size_t want)
+		{
+			size_t filled = 0;
+			while (filled < want)
+			{
+				if (fileIdx >= files.size())
+				{
+					// Pad remainder of final 64 KiB block with zeros.
+					memset(dst + filled, 0, want - filled);
+					return true;
+				}
+				const auto& [name, fh] = files[fileIdx];
+				uint64_t remaining = fh.size - bytesReadInFile;
+				if (remaining == 0)
+				{
+					fileIdx++;
+					continue;
+				}
+				size_t take = (size_t)std::min<uint64_t>(want - filled, remaining);
+				if (!reader.ReadFile(fh, bytesReadInFile, dst + filled, take))
+				{
+					status::fail("Read failed in exFAT image at file " + name);
+					return false;
+				}
+				filled += take;
+				bytesReadInFile += take;
+				bytesReadTotal += take;
+				if (bytesReadInFile == fh.size)
+				{
+					fileIdx++;
+					bytesReadInFile = 0;
+				}
+			}
+			return true;
+		}
+
+		uint64_t bytesReadInFile = 0;
+	} stream{files, reader};
+
+	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
+	{
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		size_t bytes = (size_t)((b1 - b0) * BS);
+		if (bytes > cap)
+			return false;
+		return stream.read_into(dst, bytes);
+	};
+
+	std::vector<uint32_t> osz(nblk);
+	uint64_t rawBlocks = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	BatchReader batchReader(readBatchFn, (size_t)BATCH, (size_t)BATCH * BS, 2, nblk);
+
+	std::vector<std::vector<uint8_t>> enc(BATCH);
+	std::vector<uint64_t> batchOffsets(BATCH);
+	std::vector<uint32_t> batchSizes(BATCH, (uint32_t)BS);
+	for (uint64_t i = 0; i < BATCH; i++)
+		batchOffsets[i] = i * BS;
+
+	status::ProgressBar bar("Packing exFAT", (double)totalBytes);
+
+	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
+	{
+		uint64_t batchIdx = b0 / BATCH;
+		const uint8_t* in = batchReader.get(batchIdx);
+		if (!in)
+		{
+			bar.cancel();
+			status::fail("Read failed while packing exFAT image");
+			out.abort_and_delete();
+			return 1;
+		}
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		uint64_t cnt = b1 - b0;
+		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, false, cnt, level, nth, opts.verify, enc))
+		{
+			bar.cancel();
+			out.abort_and_delete();
+			return 1;
+		}
+		batchReader.release(batchIdx);
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			auto& o = enc[i];
+			osz[b0 + i] = (uint32_t)o.size();
+			if (o.size() == BS)
+				rawBlocks++;
+			if (!out.write_hashed(o.data(), o.size()))
+			{
+				bar.cancel();
+				out.abort_and_delete();
+				return 1;
+			}
+		}
+		bar.update(std::min(b1 * BS, totalBytes));
+	}
+
+	if (stream.bytesReadTotal != totalBytes)
+	{
+		bar.cancel();
+		char buf[192];
+		snprintf(buf, sizeof(buf), "Read %llu bytes but expected %llu",
+		         (unsigned long long)stream.bytesReadTotal, (unsigned long long)totalBytes);
+		status::fail(buf);
+		out.abort_and_delete();
+		return 1;
+	}
+
+	Footer nf{};
+	auto writeTreeAndNames = [&](Footer& dstFooter) -> bool
+	{
+		// 1. Name table
+		dstFooter.sectionNames.offset = out.opos;
+		std::vector<uint32_t> nameOffsets(tb.nodeNames.size());
+		uint32_t curNameOff = 0;
+		for (size_t i = 0; i < tb.nodeNames.size(); i++)
+		{
+			nameOffsets[i] = curNameOff;
+			std::string_view name = tb.nodeNames[i];
+			if (name.size() > 0x7FFF)
+			{
+				fprintf(stderr, "node name too long (%zu chars, max %d): %.*s\n",
+				        name.size(), 0x7FFF, (int)std::min<size_t>(name.size(), 120), name.data());
+				return false;
+			}
+			if (name.size() >= 0x80)
+			{
+				uint8_t hdr[2] = {(uint8_t)((name.size() & 0x7F) | 0x80), (uint8_t)(name.size() >> 7)};
+				if (!out.write_hashed(hdr, 2))
+					return false;
+				curNameOff += 2;
+			}
+			else
+			{
+				uint8_t hdr[1] = {(uint8_t)(name.size() & 0x7F)};
+				if (!out.write_hashed(hdr, 1))
+					return false;
+				curNameOff += 1;
+			}
+			if (!out.write_hashed(name.data(), name.size()))
+				return false;
+			curNameOff += (uint32_t)name.size();
+		}
+		dstFooter.sectionNames.size = out.opos - dstFooter.sectionNames.offset;
+
+		// 2. File tree (BFS, lexicographically sorted per directory)
+		std::queue<PackNode*> q;
+		q.push(&tb.root);
+		uint32_t currentIndex = 1;
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			if (node->isFile)
+			{
+				node->nodeStartIndex = 0xFFFFFFFFu;
+				continue;
+			}
+			std::sort(node->subnodes.begin(), node->subnodes.end(),
+			          [&](PackNode* a, PackNode* b)
+			          {
+				          return CompareNodeName(tb.nodeNames[a->nameIndex], tb.nodeNames[b->nameIndex]) > 0;
+			          });
+			node->nodeStartIndex = currentIndex;
+			currentIndex += (uint32_t)node->subnodes.size();
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+
+		dstFooter.sectionFileTree.offset = out.opos;
+		q.push(&tb.root);
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			FileDirectoryEntry tmp{};
+			tmp.SetTypeAndNameOffset(node->isFile, node == &tb.root ? 0x7FFFFFFFu : nameOffsets[node->nameIndex]);
+			if (node->isFile)
+			{
+				tmp.SetFileOffset(node->fileOffset);
+				tmp.SetFileSize(node->fileSize);
+			}
+			else
+			{
+				tmp.directoryRecord.nodeStartIndex = node->nodeStartIndex;
+				tmp.directoryRecord.count = (uint32_t)node->subnodes.size();
+				tmp.directoryRecord._reserved = 0;
+			}
+			FileDirectoryEntry::Serialize(&tmp, 1, &tmp);
+			if (!out.write_hashed(&tmp, sizeof(tmp)))
+				return false;
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+		dstFooter.sectionFileTree.size = out.opos - dstFooter.sectionFileTree.offset;
+
+		// 3. Empty metadata sections
+		dstFooter.sectionMetaDirectory = {out.opos, 0};
+		dstFooter.sectionMetaData = {out.opos, 0};
+		return true;
+	};
+
+	status::phase("Writing name table, file tree and footer...");
+	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, writeTreeAndNames))
+	{
+		bar.cancel();
+		out.abort_and_delete();
+		return 1;
+	}
+	bar.finish("");
+	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
+	{
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+		         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+		         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+		status::ok(buf);
+	}
+	return 0;
+}
+
+static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false)
 {
 	std::wstring p = rawInPath;
 	while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
@@ -1172,8 +1509,14 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 	}
 	if (p.size() >= 8 && _wcsicmp(p.c_str() + p.size() - 8, L".lz4.zar") == 0)
 		return p;
+	// Strip known image/archive extensions before appending .lz4.zar.
 	if (p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".zar") == 0)
 		return p.substr(0, p.size() - 4) + L".lz4.zar";
+	if (isExfat)
+	{
+		if (p.size() >= 6 && _wcsicmp(p.c_str() + p.size() - 6, L".exfat") == 0)
+			return p.substr(0, p.size() - 6) + L".lz4.zar";
+	}
 	return p + L".lz4.zar";
 }
 
@@ -1293,9 +1636,14 @@ int main()
 		return 1;
 	}
 
+	// Detect an exFAT image among regular-file inputs.
+	bool isExfat = false;
+	if (isFile && !isDir)
+		isExfat = is_exfat_image(inPath);
+
 	if (autoOut)
 	{
-		outPath = derive_default_output(inPath, isDir);
+		outPath = derive_default_output(inPath, isDir, isExfat);
 		printf("Output: %s\n", wide_to_utf8(outPath).c_str());
 		if (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
 		{
@@ -1318,8 +1666,13 @@ int main()
 		return 1;
 	}
 
-	int rc = isDir ? pack_dir(inPath, outPath, level, nth, opts)
-	               : convert_zar(inPath, outPath, level, nth, opts);
+	int rc;
+	if (isDir)
+		rc = pack_dir(inPath, outPath, level, nth, opts);
+	else if (isExfat)
+		rc = pack_exfat(inPath, outPath, level, nth, opts);
+	else
+		rc = convert_zar(inPath, outPath, level, nth, opts);
 	pauseIfOwnConsole();
 	return rc;
 }
