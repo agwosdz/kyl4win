@@ -28,4 +28,9 @@ Porting nativo per Windows di `kyl4conv` (da [MastaG/KytyPS5-Native](https://git
 - `zarchive.exe` — tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici).
 
 ## Ricompilazione
-Avvia `build.bat`. Usa il compilatore portatile in `.toolchain\mingw64` se presente, altrimenti i compilatori MinGW-w64 / CMake / Ninja installati nel sistema (ricerca sul `PATH`).
+Avvia `build.bat`. Richiede CMake e Ninja sul `PATH`. La toolchain C/C++ viene selezionata in questo ordine:
+1. **MinGW-w64 portatile** in `.toolchain\mingw64` (se presente).
+2. **MSVC** via Visual Studio o Build Tools, individuato con `vswhere` (workload "Desktop development with C++").
+3. **MinGW-w64** già installato nel sistema (sul `PATH`).
+
+Entrambe le toolchain producono eseguibili che funzionano; con MinGW i binari sono linkati staticamente (`-static -static-libgcc -static-libstdc++`) e non richiedono DLL esterno.
