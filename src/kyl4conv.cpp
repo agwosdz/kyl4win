@@ -1583,13 +1583,20 @@ int main()
 	if (showHelp || pos.empty())
 	{
 		fprintf(showHelp ? stdout : stderr,
-		        "usage: %s <in.zar | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
+		        "usage: %s <in.zar | in.exfat | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
 		        "options:\n"
 		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
 		        "  threads=N|auto  worker threads for compression (default: all %d hardware threads)\n"
 		        "  --no-verify     skip input integrity verification and per-block round-trip checks\n"
 		        "  --help, -h, /?  show this help\n"
-		        "Tip: you can also drag and drop a .zar file or game folder onto kyl4conv.exe.\n",
+		        "\n"
+		        "output naming (when [out.lz4.zar] is omitted):\n"
+		        "  file input   -> <input filename with its extension replaced by .lz4.zar>\n"
+		        "                 (.zar/.exfat/.lz4.zar stripped; e.g. GAME.zar -> GAME.lz4.zar)\n"
+		        "  folder input -> <folder name>.lz4.zar  (next to the folder)\n"
+		        "The resolved output path is always printed before conversion starts.\n"
+		        "\n"
+		        "Tip: you can also drag and drop a .zar / .exfat file or game folder onto kyl4conv.exe.\n",
 		        wide_to_utf8(wargv[0]).c_str(), (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
 		LocalFree(wargv);
 		if (!showHelp)
@@ -1644,7 +1651,20 @@ int main()
 	if (autoOut)
 	{
 		outPath = derive_default_output(inPath, isDir, isExfat);
-		printf("Output: %s\n", wide_to_utf8(outPath).c_str());
+	}
+	// Announce the resolved output path so the user always knows where the
+	// archive will be written (explicit mode included).
+	{
+		std::string msg = "Output: " + wide_to_utf8(outPath);
+		if (autoOut && !isDir)
+			msg += "  (input filename, extension replaced with .lz4.zar)";
+		else if (autoOut && isDir)
+			msg += "  (folder name + .lz4.zar)";
+		status::phase(msg);
+	}
+
+	if (autoOut)
+	{
 		if (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
 		{
 			printf("Output file already exists. Overwrite? [y/N]: ");
