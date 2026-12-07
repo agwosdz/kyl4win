@@ -37,6 +37,20 @@ else()
 	target_compile_options(kyty_lz4 PRIVATE -w)
 endif()
 
+# miniz (public domain) - zlib-subset DEFLATE for PFSC/FFPFSC block decoding.
+add_library(kyty_miniz STATIC
+	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz_tdef.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz_tinfl.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz_zip.c"
+)
+target_include_directories(kyty_miniz PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz")
+if(MSVC)
+	target_compile_options(kyty_miniz PRIVATE /W0)
+else()
+	target_compile_options(kyty_miniz PRIVATE -w)
+endif()
+
 add_library(zarchive STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src/zarchivereader.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src/zarchivewriter.cpp"
@@ -59,7 +73,7 @@ target_include_directories(kyl4conv PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib"
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src"
 )
-target_link_libraries(kyl4conv PRIVATE zarchive libzstd_static kyty_lz4 Threads::Threads)
+target_link_libraries(kyl4conv PRIVATE zarchive libzstd_static kyty_lz4 kyty_miniz Threads::Threads)
 if(WIN32)
 	target_link_libraries(kyl4conv PRIVATE shell32)
 endif()

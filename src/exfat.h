@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,58 @@ struct FileHandle
 	std::vector<uint32_t> chain;
 };
 
+// ---- abstract image source ----------------------------------------------------
+//
+// The reader reads the exFAT volume through an ImageSource so it can be backed by
+// either a file on disk (Reader::Open) or a decoded in-memory/streamed image
+// (e.g. the PFSC payload of an FFPFSC container, via Reader::OpenSource).
+
+class ImageSource
+{
+public:
+	virtual ~ImageSource() = default;
+	// Read n bytes at an absolute byte offset in the image. Returns false on error/EOF.
+	virtual bool ReadAt(uint64_t byteOffset, void* buf, size_t n) = 0;
+};
+
+// Backs an ImageSource with a file HANDLE (positional reads via OVERLAPPED).
+class FileImageSource : public ImageSource
+{
+public:
+	explicit FileImageSource(HANDLE h) : m_file(h) {}
+	bool ReadAt(uint64_t byteOffset, void* buf, size_t n) override
+	{
+		if (m_file == INVALID_HANDLE_VALUE)
+			return false;
+		OVERLAPPED ov{};
+		ov.Offset = (DWORD)(byteOffset & 0xFFFFFFFFull);
+		ov.OffsetHigh = (DWORD)(byteOffset >> 32);
+		uint8_t* p = static_cast<uint8_t*>(buf);
+		size_t left = n;
+		while (left > 0)
+		{
+			DWORD chunk = (DWORD)((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
+			DWORD got = 0;
+			if (!::ReadFile(m_file, p, chunk, &got, &ov))
+				return false;
+			if (got == 0)
+				return false; // unexpected EOF
+			p += got;
+			left -= got;
+			ov.Offset += got;
+			if (ov.Offset > 0xFFFFFFFFu)
+			{
+				ov.OffsetHigh++;
+				ov.Offset &= 0xFFFFFFFFu;
+			}
+		}
+		return true;
+	}
+
+private:
+	HANDLE m_file;
+};
+
 // ---- the reader ---------------------------------------------------------------
 
 class Reader
@@ -108,7 +161,15 @@ public:
 
 	// Open an exFAT image file. Returns false and sets *err on failure.
 	bool Open(const std::wstring& path, std::string* err);
+	// Open an exFAT volume from an already-open image source (e.g. a decoded PFSC
+	// payload). The source must outlive the Reader. Returns false on failure.
+	bool OpenSource(ImageSource& source, std::string* err);
 	void Close();
+
+private:
+	bool OpenSourceImpl(std::string* err);
+
+public:
 
 	bool IsValid() const { return m_open; }
 	const BootSector& boot() const { return m_boot; }
@@ -128,12 +189,14 @@ public:
 	uint64_t FileCount() const { return m_fileCount; }
 
 private:
-	HANDLE m_file = INVALID_HANDLE_VALUE;
+	HANDLE m_file = INVALID_HANDLE_VALUE; // owned only when opened from a path
+	std::unique_ptr<FileImageSource> m_ownedSource;
+	ImageSource* m_source = nullptr;      // active image source (file or decoded)
 	BootSector m_boot;
 	bool m_open = false;
 	uint64_t m_fileCount = 0;
 
-	// Raw byte I/O at an absolute byte offset in the image.
+	// Raw byte I/O at an absolute byte offset in the image (delegates to m_source).
 	bool ReadAt(uint64_t byteOffset, void* buf, size_t n);
 	// Byte offset of a cluster's first byte in the image.
 	uint64_t clusterByteOffset(uint32_t cluster) const;
@@ -159,31 +222,9 @@ private:
 
 inline bool Reader::ReadAt(uint64_t byteOffset, void* buf, size_t n)
 {
-	if (m_file == INVALID_HANDLE_VALUE)
+	if (!m_source)
 		return false;
-	OVERLAPPED ov{};
-	ov.Offset = (DWORD)(byteOffset & 0xFFFFFFFFull);
-	ov.OffsetHigh = (DWORD)(byteOffset >> 32);
-	uint8_t* p = static_cast<uint8_t*>(buf);
-	size_t left = n;
-	while (left > 0)
-	{
-		DWORD chunk = (DWORD)((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
-		DWORD got = 0;
-		if (!::ReadFile(m_file, p, chunk, &got, &ov))
-			return false;
-		if (got == 0)
-			return false; // unexpected EOF
-		p += got;
-		left -= got;
-		ov.Offset += got;
-		if (ov.Offset > 0xFFFFFFFFu)
-		{
-			ov.OffsetHigh++;
-			ov.Offset &= 0xFFFFFFFFu;
-		}
-	}
-	return true;
+	return m_source->ReadAt(byteOffset, buf, n);
 }
 
 inline bool Reader::Open(const std::wstring& path, std::string* err)
@@ -197,6 +238,20 @@ inline bool Reader::Open(const std::wstring& path, std::string* err)
 			*err = "cannot open image file (Win32 error " + std::to_string(GetLastError()) + ")";
 		return false;
 	}
+	m_ownedSource = std::make_unique<FileImageSource>(m_file);
+	m_source = m_ownedSource.get();
+	return OpenSourceImpl(err);
+}
+
+inline bool Reader::OpenSource(ImageSource& source, std::string* err)
+{
+	Close();
+	m_source = &source;
+	return OpenSourceImpl(err);
+}
+
+inline bool Reader::OpenSourceImpl(std::string* err)
+{
 	if (!ParseBootSector(err))
 	{
 		Close();
@@ -216,6 +271,8 @@ inline void Reader::Close()
 	if (m_file != INVALID_HANDLE_VALUE)
 		CloseHandle(m_file);
 	m_file = INVALID_HANDLE_VALUE;
+	m_ownedSource.reset();
+	m_source = nullptr;
 	m_open = false;
 	m_fat.clear();
 }
