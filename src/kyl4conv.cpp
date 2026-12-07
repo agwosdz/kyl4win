@@ -18,6 +18,7 @@
 #include "status.h"
 #include "exfat.h"
 #include "ffpfsc.h"
+#include "ufs2.h"
 #include <lz4.h>
 #include <lz4hc.h>
 #include <zstd.h>
@@ -1199,6 +1200,26 @@ static bool is_ffpfsc_image(const std::wstring& path)
 	return magic == 20130315;
 }
 
+// Detect a UFS2 (FFPKG) image by its superblock magic (0x19540119 at 0x10000+0x55C).
+static bool is_ufs2_image(const std::wstring& path)
+{
+	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+	                       FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	uint8_t buf[4];
+	OVERLAPPED ov{};
+	ov.Offset = (DWORD)0x1055C;
+	ov.OffsetHigh = 0;
+	DWORD got = 0;
+	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, &ov);
+	CloseHandle(h);
+	if (!ok || got < 4)
+		return false;
+	uint32_t magic = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+	return magic == 0x19540119;
+}
+
 // Recursively enumerate an exFAT image into a flat list of (path, size) plus the
 // archive tree structure, mirroring pack_dir's TreeBuilder. Returns false on error.
 static bool enumerate_exfat(exfat::Reader& r, const std::string& prefix, TreeBuilder& tb,
@@ -1807,7 +1828,322 @@ static int pack_ffpfsc(const std::wstring& inPathW, const std::wstring& outPath,
 	return 0;
 }
 
-static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false)
+// --- UFS2 (FFPKG) image -> KYL4 .lz4.zar packer --------------------------------
+//
+// Reads a UFS2 filesystem image (FFPKG) and streams every file through the same
+// LZ4-HC/KYL4 pipeline. No intermediate extraction: files are read block-by-block
+// through the FFS pointer tree on demand.
+
+// Recursively enumerate a UFS2 image into the tree + flat file list.
+static bool enumerate_ufs2(ufs2::Reader& r, const std::string& prefix, TreeBuilder& tb,
+                           std::vector<std::pair<std::string, ufs2::FileHandle>>& files,
+                           std::string* err)
+{
+	std::vector<ufs2::DirectoryEntry> entries;
+	if (!r.ListDirectory(prefix, entries, err))
+		return false;
+	for (const auto& e : entries)
+	{
+		std::string full = prefix.empty() ? e.name : prefix + "/" + e.name;
+		if (e.isDirectory)
+		{
+			if (!tb.add_dir(full))
+			{
+				if (err) *err = "failed to register directory: " + full;
+				return false;
+			}
+			if (!enumerate_ufs2(r, full, tb, files, err))
+				return false;
+		}
+		else
+		{
+			ufs2::FileHandle fh;
+			if (!r.OpenFile(full, &fh, err))
+				return false;
+			if (!tb.add_file(full, fs::path(), e.size))
+			{
+				if (err) *err = "failed to register file: " + full;
+				return false;
+			}
+			files.push_back({full, std::move(fh)});
+		}
+	}
+	return true;
+}
+
+static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, int level, int nth,
+                     const ConvertOptions& opts)
+{
+	ufs2::Reader reader;
+	std::string err;
+	status::phase("Opening UFS2 (FFPKG) image...");
+	if (!reader.Open(inPathW, &err))
+	{
+		status::fail("Cannot open UFS2 image: " + err);
+		return 1;
+	}
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "UFS2: bsize=%u fsize=%u ncg=%u ipg=%u volname=%s",
+		         reader.sb().bsize, reader.sb().fsize, reader.sb().ncg, reader.sb().ipg,
+		         reader.sb().volname.c_str());
+		status::phase(info);
+	}
+
+	TreeBuilder tb;
+	std::vector<std::pair<std::string, ufs2::FileHandle>> files;
+	status::phase("Scanning UFS2 image...");
+	if (!enumerate_ufs2(reader, "", tb, files, &err))
+	{
+		status::fail("UFS2 scan failed: " + err);
+		return 1;
+	}
+
+	uint64_t totalBytes = tb.totalBytes;
+	uint64_t nblk = totalBytes == 0 ? 1 : (totalBytes + BS - 1) / BS;
+	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
+
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "%s: %zu files, %s raw, %llu blocks, LZ4-HC level %d, %d threads",
+		         wide_to_utf8(inPathW).c_str(), files.size(),
+		         status::fmt_gb((double)totalBytes).c_str(), (unsigned long long)nblk, level, nth);
+		status::phase(info);
+	}
+
+	WinOutWriter out;
+	if (!out.open(outPath))
+		return 1;
+
+	// Stream state: reads file bytes sequentially from the UFS2 image.
+	struct Ufs2Stream
+	{
+		const std::vector<std::pair<std::string, ufs2::FileHandle>>& files;
+		ufs2::Reader& reader;
+		size_t fileIdx = 0;
+		uint64_t bytesReadInFile = 0;
+		uint64_t bytesReadTotal = 0;
+
+		bool read_into(uint8_t* dst, size_t want)
+		{
+			size_t filled = 0;
+			while (filled < want)
+			{
+				if (fileIdx >= files.size())
+				{
+					memset(dst + filled, 0, want - filled);
+					return true;
+				}
+				const auto& [name, fh] = files[fileIdx];
+				uint64_t remaining = fh.size - bytesReadInFile;
+				if (remaining == 0)
+				{
+					fileIdx++;
+					continue;
+				}
+				size_t take = (size_t)std::min<uint64_t>(want - filled, remaining);
+				if (!reader.ReadFile(fh, bytesReadInFile, dst + filled, take))
+				{
+					status::fail("Read failed in UFS2 image at file " + name);
+					return false;
+				}
+				filled += take;
+				bytesReadInFile += take;
+				bytesReadTotal += take;
+				if (bytesReadInFile == fh.size)
+				{
+					fileIdx++;
+					bytesReadInFile = 0;
+				}
+			}
+			return true;
+		}
+	} stream{files, reader};
+
+	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
+	{
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		size_t bytes = (size_t)((b1 - b0) * BS);
+		if (bytes > cap)
+			return false;
+		return stream.read_into(dst, bytes);
+	};
+
+	std::vector<uint32_t> osz(nblk);
+	uint64_t rawBlocks = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	BatchReader batchReader(readBatchFn, (size_t)BATCH, (size_t)BATCH * BS, 2, nblk);
+
+	std::vector<std::vector<uint8_t>> enc(BATCH);
+	std::vector<uint64_t> batchOffsets(BATCH);
+	std::vector<uint32_t> batchSizes(BATCH, (uint32_t)BS);
+	for (uint64_t i = 0; i < BATCH; i++)
+		batchOffsets[i] = i * BS;
+
+	status::ProgressBar bar("Packing UFS2", (double)totalBytes);
+
+	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
+	{
+		uint64_t batchIdx = b0 / BATCH;
+		const uint8_t* in = batchReader.get(batchIdx);
+		if (!in)
+		{
+			bar.cancel();
+			status::fail("Read failed while packing UFS2 image");
+			out.abort_and_delete();
+			return 1;
+		}
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		uint64_t cnt = b1 - b0;
+		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, false, cnt, level, nth, opts.verify, enc))
+		{
+			bar.cancel();
+			out.abort_and_delete();
+			return 1;
+		}
+		batchReader.release(batchIdx);
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			auto& o = enc[i];
+			osz[b0 + i] = (uint32_t)o.size();
+			if (o.size() == BS)
+				rawBlocks++;
+			if (!out.write_hashed(o.data(), o.size()))
+			{
+				bar.cancel();
+				out.abort_and_delete();
+				return 1;
+			}
+		}
+		bar.update(std::min(b1 * BS, totalBytes));
+	}
+
+	if (stream.bytesReadTotal != totalBytes)
+	{
+		bar.cancel();
+		char buf[192];
+		snprintf(buf, sizeof(buf), "Read %llu bytes but expected %llu",
+		         (unsigned long long)stream.bytesReadTotal, (unsigned long long)totalBytes);
+		status::fail(buf);
+		out.abort_and_delete();
+		return 1;
+	}
+
+	Footer nf{};
+	auto writeTreeAndNames = [&](Footer& dstFooter) -> bool
+	{
+		dstFooter.sectionNames.offset = out.opos;
+		std::vector<uint32_t> nameOffsets(tb.nodeNames.size());
+		uint32_t curNameOff = 0;
+		for (size_t i = 0; i < tb.nodeNames.size(); i++)
+		{
+			nameOffsets[i] = curNameOff;
+			std::string_view name = tb.nodeNames[i];
+			if (name.size() > 0x7FFF)
+			{
+				fprintf(stderr, "node name too long (%zu chars, max %d): %.*s\n",
+				        name.size(), 0x7FFF, (int)std::min<size_t>(name.size(), 120), name.data());
+				return false;
+			}
+			if (name.size() >= 0x80)
+			{
+				uint8_t hdr[2] = {(uint8_t)((name.size() & 0x7F) | 0x80), (uint8_t)(name.size() >> 7)};
+				if (!out.write_hashed(hdr, 2))
+					return false;
+				curNameOff += 2;
+			}
+			else
+			{
+				uint8_t hdr[1] = {(uint8_t)(name.size() & 0x7F)};
+				if (!out.write_hashed(hdr, 1))
+					return false;
+				curNameOff += 1;
+			}
+			if (!out.write_hashed(name.data(), name.size()))
+				return false;
+			curNameOff += (uint32_t)name.size();
+		}
+		dstFooter.sectionNames.size = out.opos - dstFooter.sectionNames.offset;
+
+		std::queue<PackNode*> q;
+		q.push(&tb.root);
+		uint32_t currentIndex = 1;
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			if (node->isFile)
+			{
+				node->nodeStartIndex = 0xFFFFFFFFu;
+				continue;
+			}
+			std::sort(node->subnodes.begin(), node->subnodes.end(),
+			          [&](PackNode* a, PackNode* b)
+			          {
+				          return CompareNodeName(tb.nodeNames[a->nameIndex], tb.nodeNames[b->nameIndex]) > 0;
+			          });
+			node->nodeStartIndex = currentIndex;
+			currentIndex += (uint32_t)node->subnodes.size();
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+
+		dstFooter.sectionFileTree.offset = out.opos;
+		q.push(&tb.root);
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			FileDirectoryEntry tmp{};
+			tmp.SetTypeAndNameOffset(node->isFile, node == &tb.root ? 0x7FFFFFFFu : nameOffsets[node->nameIndex]);
+			if (node->isFile)
+			{
+				tmp.SetFileOffset(node->fileOffset);
+				tmp.SetFileSize(node->fileSize);
+			}
+			else
+			{
+				tmp.directoryRecord.nodeStartIndex = node->nodeStartIndex;
+				tmp.directoryRecord.count = (uint32_t)node->subnodes.size();
+				tmp.directoryRecord._reserved = 0;
+			}
+			FileDirectoryEntry::Serialize(&tmp, 1, &tmp);
+			if (!out.write_hashed(&tmp, sizeof(tmp)))
+				return false;
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+		dstFooter.sectionFileTree.size = out.opos - dstFooter.sectionFileTree.offset;
+
+		dstFooter.sectionMetaDirectory = {out.opos, 0};
+		dstFooter.sectionMetaData = {out.opos, 0};
+		return true;
+	};
+
+	status::phase("Writing name table, file tree and footer...");
+	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, writeTreeAndNames))
+	{
+		bar.cancel();
+		out.abort_and_delete();
+		return 1;
+	}
+	bar.finish("");
+	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
+	{
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+		         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+		         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+		status::ok(buf);
+	}
+	return 0;
+}
+
+static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false, bool isUfs2 = false)
 {
 	std::wstring p = rawInPath;
 	while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
@@ -1827,6 +2163,8 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 		return p.substr(0, p.size() - 6) + L".lz4.zar";
 	if (isFfpfsc && p.size() >= 7 && _wcsicmp(p.c_str() + p.size() - 7, L".ffpfsc") == 0)
 		return p.substr(0, p.size() - 7) + L".lz4.zar";
+	if (isUfs2 && p.size() >= 6 && _wcsicmp(p.c_str() + p.size() - 6, L".ffpkg") == 0)
+		return p.substr(0, p.size() - 6) + L".lz4.zar";
 	return p + L".lz4.zar";
 }
 
@@ -1956,16 +2294,19 @@ int main()
 	// Detect image formats among regular-file inputs.
 	bool isExfat = false;
 	bool isFfpfsc = false;
+	bool isUfs2 = false;
 	if (isFile && !isDir)
 	{
 		isExfat = is_exfat_image(inPath);
 		if (!isExfat)
 			isFfpfsc = is_ffpfsc_image(inPath);
+		if (!isExfat && !isFfpfsc)
+			isUfs2 = is_ufs2_image(inPath);
 	}
 
 	if (autoOut)
 	{
-		outPath = derive_default_output(inPath, isDir, isExfat, isFfpfsc);
+		outPath = derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2);
 	}
 	// Announce the resolved output path so the user always knows where the
 	// archive will be written (explicit mode included).
@@ -2008,6 +2349,8 @@ int main()
 		rc = pack_exfat(inPath, outPath, level, nth, opts);
 	else if (isFfpfsc)
 		rc = pack_ffpfsc(inPath, outPath, level, nth, opts);
+	else if (isUfs2)
+		rc = pack_ufs2(inPath, outPath, level, nth, opts);
 	else
 		rc = convert_zar(inPath, outPath, level, nth, opts);
 	pauseIfOwnConsole();
