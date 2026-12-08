@@ -612,6 +612,28 @@ private:
 		return false;
 	}
 
+	// Enumerate the system's drives for the top-level drive selector. Returns the ready
+	// fixed/removable/network drives as "C:", "D:", ... in ascending order. Optical drives
+	// and empty removable slots are skipped (they cannot hold conversion inputs usefully).
+	static std::vector<std::wstring> list_drives()
+	{
+		std::vector<std::wstring> drives;
+		DWORD mask = ::GetLogicalDrives();
+		if (mask == 0)
+			return drives;
+		for (int i = 0; i < 26; i++)
+		{
+			if (!(mask & (1u << i)))
+				continue;
+			WCHAR root[4] = {(WCHAR)(L'A' + i), L':', L'\\', 0};
+			UINT type = ::GetDriveTypeW(root);
+			if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_CDROM)
+				continue; // no media / optical
+			drives.push_back(std::wstring(1, (WCHAR)(L'A' + i)) + L":");
+		}
+		return drives;
+	}
+
 	// Total size in bytes of an input: the file size for a regular file, or the recursive
 	// sum of regular files for a directory (symlinks/inaccessible entries skipped). Returns
 	// false only when the path cannot be stat'd at all.
@@ -729,7 +751,9 @@ private:
 	bool browse()
 	{
 		int h = m_screen.height();
-		int listH = std::max(3, h - 6);
+		// Line budget: title, drive bar, path, (optional) selection, separator, list,
+		// separator, help = up to 8 chrome lines; the list gets the rest.
+		int listH = std::max(3, h - 7);
 
 		for (;;)
 		{
@@ -739,8 +763,38 @@ private:
 			if (m_cursor >= m_scroll + (size_t)listH)
 				m_scroll = m_cursor - (size_t)listH + 1;
 
+			// Enumerate drives and resolve the current drive EVERY frame (cheap) so the
+			// selector bar and its highlight stay in sync after a drive jump or folder
+			// navigation, and pick up drives inserted/removed while the TUI is open.
+			std::vector<std::wstring> drives = list_drives();
+			std::wstring curDrive;
+			if (!m_cwd.empty())
+			{
+				std::wstring root = m_cwd.root_path().wstring();
+				if (root.size() >= 2)
+					curDrive = root.substr(0, 2); // "C:"
+			}
+
 			std::vector<std::string> lines;
 			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  select inputs" + status::c_reset());
+
+			// Drive selector bar: one entry per drive, the current one highlighted.
+			// Number keys 1..9 jump to that drive (see the key handler below).
+			{
+				std::string bar = line_of(" ", status::c_dim(), "Drives:", status::c_reset());
+				for (size_t i = 0; i < drives.size(); i++)
+				{
+					std::string label = w2u(drives[i]);
+					bool active = (drives[i] == curDrive);
+					std::string num = std::to_string(i + 1);
+					if (active)
+						bar += line_of("  [", status::c_green(), status::c_bold()) + num + ":" + label + status::c_reset() + "]";
+					else
+						bar += line_of("   ", status::c_dim()) + num + ":" + label + " ";
+				}
+				lines.push_back(bar);
+			}
+
 			lines.push_back(line_of(" ", status::c_dim(), "Path: ", m_cwd.string(), status::c_reset()));
 			if (!m_selected.empty())
 				lines.push_back(line_of(" ", status::c_green(), std::to_string(m_selected.size()) + " selected", status::c_reset()));
@@ -778,11 +832,22 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"Up/Down move · Space toggle (optional) · Enter/S convert hovered · Esc/Backspace up · q quit", status::c_reset()));
+				"1-9 drive · Up/Down move · Space toggle · Enter/S convert · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
+			// Number keys 1..9 jump to the corresponding drive in the selector bar.
+			if (k.key == Key::Char && k.ch >= L'1' && k.ch <= L'9')
+			{
+				int idx = k.ch - L'1';
+				if (idx < (int)drives.size())
+				{
+					m_cwd = fs::path(drives[idx]);
+					refresh();
+				}
+				continue;
+			}
 			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
 			else if (k.key == Key::Char && k.ch == L' ')
