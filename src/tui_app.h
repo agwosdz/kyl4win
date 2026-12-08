@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -110,8 +111,7 @@ public:
 		// background left black" bug), then switch to the alternate screen buffer
 		// and hide the cursor. fflush after the initial sequences is essential:
 		// conhost/ConPTY may not render the alt-screen switch until the bytes are
-		// actually flushed AND an input event forces a redraw (the "black until
-		// keypress" symptom) — the first draw() + repaint() below forces that.
+		// actually flushed — the first draw() below forces that.
 		fputs("\x1b[0m", stdout);     // reset colors/attributes
 		fputs("\x1b[?1049h", stdout); // alt screen buffer
 		fputs("\x1b[?25l", stdout);   // hide cursor
@@ -134,42 +134,6 @@ public:
 	~Screen() { exit(); }
 
 	bool active() const { return m_in; }
-
-	// Force the console window to repaint after a frame has been written.
-	//
-	// Legacy conhost (the window you get from double-clicking or drag-and-drop,
-	// as opposed to Windows Terminal) does not always repaint after virtual-
-	// terminal writes: the screen BUFFER is updated, but the WINDOW keeps showing
-	// the old (blank/black) content until some event — typically a keypress —
-	// forces a refresh. That is exactly the "black screen that only lights up
-	// when I press a key" symptom.
-	//
-	// The reliable nudge is ScrollConsoleScreenBuffer with a zero displacement:
-	// it forces conhost to re-render the whole scrolled region (the entire
-	// visible screen when the source/destination rectangles are identical), which
-	// repaints the window without changing any content. A plain attribute toggle
-	// only marks one cell dirty and is not enough.
-	void repaint()
-	{
-		if (!m_in)
-			return;
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (h == INVALID_HANDLE_VALUE)
-			return;
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (!GetConsoleScreenBufferInfo(h, &info))
-			return;
-
-		// Scroll the visible window onto itself (zero displacement). This is a
-		// no-op for content but forces a full repaint of the window.
-		SMALL_RECT scrollRect = info.srWindow;
-		COORD bufferCoord = {0, 0};
-		COORD destinationOrigin = {info.srWindow.Left, info.srWindow.Top};
-		CHAR_INFO fill;
-		fill.Char.AsciiChar = ' ';
-		fill.Attributes = info.wAttributes;
-		::ScrollConsoleScreenBufferW(h, &scrollRect, nullptr, destinationOrigin, &fill);
-	}
 
 	int width() const
 	{
@@ -241,9 +205,6 @@ public:
 
 		fwrite(frame.data(), 1, frame.size(), stdout);
 		fflush(stdout);
-		// Nudge legacy conhost to repaint the window (it otherwise waits for an
-		// input event — the "black until keypress" symptom).
-		repaint();
 	}
 
 private:
@@ -442,17 +403,15 @@ public:
 		m_screen.enter();
 		m_cwd = fs::current_path();
 		refresh();
-		// Synthetic startup redraw: draw the first frame and force a repaint BEFORE
-		// the input loop blocks on read_key(). conhost/ConPTY may not render the
-		// initial alternate-screen content until an input event triggers a redraw
-		// (the "black screen until keypress" symptom); drawing + repainting up front
-		// means the first screen is visible without any keypress.
+		// Synthetic startup redraw: draw the first frame BEFORE the input loop
+		// blocks on read_key(), so the first screen is visible without any keypress
+		// (conhost/ConPTY may not render the initial alternate-screen content until
+		// the bytes are flushed and an event triggers a redraw).
 		{
 			std::vector<std::string> boot;
 			boot.push_back(std::string(status::c_bold()) + "kyl4conv" + status::c_reset());
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
-			m_screen.repaint();
 		}
 		while (!m_quit)
 		{
@@ -877,7 +836,24 @@ inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> con
 		return 100;
 	Screen screen;
 	App app(screen);
-	return app.run(std::move(convert));
+	try
+	{
+		return app.run(std::move(convert));
+	}
+	catch (const std::exception& e)
+	{
+		// Leave the alternate screen so the error is readable on the main buffer
+		// instead of being erased when the window closes.
+		screen.exit();
+		fprintf(stderr, "TUI error: %s\n", e.what());
+		return 3;
+	}
+	catch (...)
+	{
+		screen.exit();
+		fprintf(stderr, "TUI error: unknown exception\n");
+		return 3;
+	}
 }
 
 } // namespace tui_app

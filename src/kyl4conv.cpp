@@ -2491,8 +2491,13 @@ int main()
 			LocalFree(wargv);
 			return 2;
 		}
+		// rc == 3 means the TUI hit an exception; tui_app::run already printed it
+		// and left the alternate screen, so the window would otherwise close
+		// instantly in cmd/double-click and hide the error.
+		if (rc != 0)
+			pauseIfOwnConsole();
 		LocalFree(wargv);
-		return 0;
+		return rc == 3 ? 3 : 0;
 	}
 
 	if (showHelp || pos.empty())
