@@ -114,6 +114,13 @@ struct KeyEvent
 // Blocking read of one key press. Arrow keys / Enter / Esc / Backspace / Tab are
 // translated; printable characters come back as Key::Char with the UTF-16 code.
 // Non-key events (mouse, window-buffer resizes) and key-up records are skipped.
+//
+// Important: MOUSE_EVENT records are deliberately NOT skipped silently. With
+// QuickEdit/Mark mode enabled (the Windows console default), a single click or
+// any mouse activity starts a text selection, which freezes the screen and
+// hides the cursor — the "frame appeared then disappeared" symptom. We log
+// mouse/resize events and, on a ReadConsoleInputW failure, log the error so the
+// freeze is diagnosable instead of silent.
 inline KeyEvent read_key()
 {
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
@@ -122,9 +129,22 @@ inline KeyEvent read_key()
 		INPUT_RECORD ir;
 		DWORD n = 0;
 		if (!::ReadConsoleInputW(hin, &ir, 1, &n))
+		{
+			tui_log("read_key: ReadConsoleInputW FAILED err=" + std::to_string(GetLastError()));
 			return {Key::None, 0};
-		if (ir.EventType != KEY_EVENT)
+		}
+		if (ir.EventType == MOUSE_EVENT)
+		{
+			tui_log("read_key: MOUSE_EVENT (selection/mark mode?) button=" +
+			        std::to_string(ir.Event.MouseEvent.dwButtonState) +
+			        " flags=0x" + std::to_string(ir.Event.MouseEvent.dwEventFlags));
 			continue;
+		}
+		if (ir.EventType != KEY_EVENT)
+		{
+			tui_log("read_key: event type=" + std::to_string(ir.EventType) + " (ignored)");
+			continue;
+		}
 		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
 		if (!k.bKeyDown)
 			continue; // ignore key-up records
@@ -152,6 +172,32 @@ inline KeyEvent read_key()
 
 // ---- screen -------------------------------------------------------------------
 
+// Disable QuickEdit / Insert / Mark mode on the console input handle. With these
+// enabled (the Windows console default), a single mouse click or any mouse event
+// starts a text selection that FREEZES the screen and hides the cursor — the
+// "TUI appeared then disappeared" symptom. TUIs must own the mouse.
+inline void disable_quick_edit()
+{
+	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+	if (hin == INVALID_HANDLE_VALUE)
+		return;
+	DWORD mode = 0;
+	if (!GetConsoleMode(hin, &mode))
+		return;
+	DWORD cleared = mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE | ENABLE_MOUSE_INPUT);
+	if (cleared != mode)
+	{
+		if (SetConsoleMode(hin, cleared))
+			tui_log("quick-edit: disabled (mode 0x" + std::to_string(mode) + " -> 0x" + std::to_string(cleared) + ")");
+		else
+			tui_log("quick-edit: SetConsoleMode FAILED err=" + std::to_string(GetLastError()));
+	}
+	else
+	{
+		tui_log("quick-edit: already disabled (mode 0x" + std::to_string(mode) + ")");
+	}
+}
+
 // Owns the alternate-screen session and draws padded, flicker-free frames.
 class Screen
 {
@@ -160,6 +206,7 @@ public:
 	{
 		if (m_in)
 			return;
+		disable_quick_edit();
 		// Reset any inherited color/attribute state first (the "foreground and
 		// background left black" bug), then switch to the alternate screen buffer
 		// and hide the cursor. fflush after the initial sequences is essential:
