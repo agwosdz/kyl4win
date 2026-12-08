@@ -48,6 +48,59 @@ namespace tui_app
 
 namespace fs = std::filesystem;
 
+// ---- diagnostics ----------------------------------------------------------------
+//
+// When the TUI dies ("briefly appears then disappears"), the window usually closes
+// before any message can be read. To find out where it dies, every step of the app
+// writes a timestamped line to %TEMP%\kyl4conv-tui.log. If the process crashes
+// (access violation, unhandled C++ exception), the log still shows the last step
+// that ran. Set KYL4_TUI_LOG=0 to disable.
+inline void tui_log(const std::string& msg)
+{
+	static bool disabled = [] {
+		wchar_t buf[16];
+		DWORD n = GetEnvironmentVariableW(L"KYL4_TUI_LOG", buf, 16);
+		return n > 0 && buf[0] == L'0';
+	}();
+	if (disabled)
+		return;
+	wchar_t path[MAX_PATH];
+	DWORD n = GetEnvironmentVariableW(L"TEMP", path, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH)
+		return;
+	fs::path logPath = fs::path(path) / L"kyl4conv-tui.log";
+	FILE* f = nullptr;
+	if (fopen_s(&f, logPath.string().c_str(), "a") != 0 || !f)
+		return;
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	fprintf(f, "[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.c_str());
+	fclose(f);
+}
+
+// Unhandled-exception filter: catches SEH exceptions (access violations, etc.)
+// that C++ catch(...) does NOT catch on MinGW. Runs BEFORE the alt-screen exit,
+// so the message is still readable.
+LONG WINAPI tui_unhandled_filter(EXCEPTION_POINTERS* ep)
+{
+	std::string code;
+	{
+		char hex[16];
+		snprintf(hex, sizeof(hex), "0x%08X", ep->ExceptionRecord->ExceptionCode);
+		code = hex;
+	}
+	tui_log("UNHANDLED EXCEPTION code=" + code +
+	        " address=" + std::to_string((uintptr_t)ep->ExceptionRecord->ExceptionAddress));
+	// Leave the alternate screen so the message is visible on the main buffer.
+	fputs("\x1b[0m", stdout);
+	fputs("\x1b[?25h", stdout);
+	fputs("\x1b[?1049l", stdout);
+	fflush(stdout);
+	fprintf(stderr, "\nFATAL: unhandled exception %s at %p\n",
+	        code.c_str(), ep->ExceptionRecord->ExceptionAddress);
+	return EXCEPTION_EXECUTE_HANDLER;
+}
+
 // ---- keyboard -----------------------------------------------------------------
 
 enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, None };
@@ -400,9 +453,13 @@ public:
 	// Returns 0 on quit.
 	int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
+		tui_log("run: start");
 		m_screen.enter();
+		tui_log("run: screen entered");
 		m_cwd = fs::current_path();
+		tui_log("run: cwd=" + m_cwd.string());
 		refresh();
+		tui_log("run: refresh done, entries=" + std::to_string(m_entries.size()));
 		// Synthetic startup redraw: draw the first frame BEFORE the input loop
 		// blocks on read_key(), so the first screen is visible without any keypress
 		// (conhost/ConPTY may not render the initial alternate-screen content until
@@ -412,10 +469,14 @@ public:
 			boot.push_back(std::string(status::c_bold()) + "kyl4conv" + status::c_reset());
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
+			tui_log("run: boot frame drawn");
 		}
 		while (!m_quit)
 		{
 			bool quit = false;
+			tui_log("loop: mode=" + std::string(m_mode == Mode::Browse ? "Browse" :
+			                            m_mode == Mode::Options ? "Options" :
+			                            m_mode == Mode::Confirm ? "Confirm" : "Results"));
 			switch (m_mode)
 			{
 			case Mode::Browse:  quit = browse();  break;
@@ -426,6 +487,7 @@ public:
 			if (quit || m_quit)
 				break;
 		}
+		tui_log("run: exiting loop");
 		m_screen.exit();
 		return 0;
 	}
@@ -516,9 +578,13 @@ private:
 	{
 		int h = m_screen.height();
 		int listH = std::max(3, h - 6);
+		tui_log("browse: enter h=" + std::to_string(h) + " listH=" + std::to_string(listH) +
+		        " entries=" + std::to_string(m_entries.size()));
 
 		for (;;)
 		{
+			tui_log("browse: frame cursor=" + std::to_string(m_cursor) +
+			        " scroll=" + std::to_string(m_scroll) + " selected=" + std::to_string(m_selected.size()));
 			// Keep the cursor visible.
 			if (m_cursor < m_scroll)
 				m_scroll = m_cursor;
@@ -567,8 +633,10 @@ private:
 				"Up/Down move · Space toggle · Enter convert selection · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
+			tui_log("browse: frame drawn, waiting for key");
 
 			KeyEvent k = read_key();
+			tui_log("browse: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch));
 			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
 			else if (k.key == Key::Char && k.ch == L' ')
@@ -828,12 +896,17 @@ inline void print_console_state()
 }
 
 // Entry point. Returns 0 on normal quit, 100 if there is no TTY (caller should
-// fall back to the CLI). `convert` performs the actual conversion for one input;
+// fall back to the CLI), 3 on an internal error (message already printed).
+// `convert` performs the actual conversion for one input;
 // the bool is the delete-source flag (the callback removes the source on success).
 inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 {
 	if (!status::g_isTty || !status::g_useAnsi)
 		return 100;
+	// Catch SEH exceptions (access violations, etc.) that C++ catch(...) does not
+	// catch on MinGW: log them, leave the alt screen, and report.
+	SetUnhandledExceptionFilter(tui_unhandled_filter);
+	tui_log("=== tui_app::run ===");
 	Screen screen;
 	App app(screen);
 	try
@@ -844,12 +917,14 @@ inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> con
 	{
 		// Leave the alternate screen so the error is readable on the main buffer
 		// instead of being erased when the window closes.
+		tui_log("run: C++ exception: " + std::string(e.what()));
 		screen.exit();
 		fprintf(stderr, "TUI error: %s\n", e.what());
 		return 3;
 	}
 	catch (...)
 	{
+		tui_log("run: unknown C++ exception");
 		screen.exit();
 		fprintf(stderr, "TUI error: unknown exception\n");
 		return 3;
