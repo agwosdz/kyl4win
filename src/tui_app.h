@@ -261,61 +261,175 @@ public:
 		return 24;
 	}
 
-	// Draw `lines` (plain text; ANSI escape codes allowed). Each line is
-	// truncated to `w` VISIBLE columns (ANSI escape sequences and UTF-8
-	// continuation bytes are not counted as columns), padded with spaces to the
-	// full width, and the whole frame is written in one fwrite. The final row
-	// ends with '\r' (no scroll). This is ANSI-aware: padding is measured in
-	// visible columns, and truncation never lands inside an escape sequence or
-	// splits a UTF-8 codepoint — otherwise a dangling "\x1b[" would bleed color
-	// across the rest of the frame (the "black/garbage" rendering bug).
+	// Draw `lines` directly into the console screen buffer with
+	// WriteConsoleOutputCharacter/Attribute, then force a window repaint.
+	//
+	// Why not VT writes: writing an ANSI frame to stdout and relying on the
+	// terminal to repaint it races with conhost/Windows Terminal's event loop —
+	// the diagnostic log showed spurious WINDOW_BUFFER_SIZE_EVENT records firing
+	// after every keypress, and that event path blanks the frame ("appears then
+	// disappears / only redraws on change"). Writing straight into the screen
+	// buffer bypasses that path: the buffer IS the window, so a repaint nudge is
+	// all that is needed.
+	//
+	// ANSI escape sequences in `lines` are interpreted here (SGR colors, bold,
+	// dim) so the existing screen code keeps working; each line is clipped to the
+	// window width, never mid-escape or mid-codepoint.
 	void draw(const std::vector<std::string>& lines)
 	{
 		if (!m_in)
 			return;
-		int w = width();
-		int h = height();
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (!GetConsoleScreenBufferInfo(h, &info))
+			return;
 
-		std::string frame;
-		frame.reserve((size_t)h * (size_t)(w + 16));
-		if (m_first)
-		{
-			frame += "\x1b[2J";
-			m_first = false;
-		}
-		frame += "\x1b[H";
+		int w = info.srWindow.Right - info.srWindow.Left + 1;
+		int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
+		if (w < 20) w = 80;
+		if (hgt < 8) hgt = 24;
+
+		// Default attributes for this frame.
+		WORD defAttr = info.wAttributes;
+		WORD curAttr = defAttr;
+
+		// Row 0 of the visible window.
+		COORD origin = {info.srWindow.Left, info.srWindow.Top};
+		std::vector<WCHAR> chars((size_t)w * (size_t)hgt, L' ');
+		std::vector<WORD> attrs((size_t)w * (size_t)hgt, defAttr);
 
 		int used = 0;
-		for (; used < h && used < (int)lines.size(); ++used)
+		for (; used < hgt && used < (int)lines.size(); ++used)
 		{
-			std::string rendered = clip_visible(lines[used], (size_t)w);
-			frame += rendered;
-			// Pad by the number of VISIBLE columns still missing.
-			size_t vis = visible_width(rendered);
-			size_t pad = vis < (size_t)w ? (size_t)w - vis : 0;
-			frame.append(pad, ' ');
+			const std::string& s = lines[used];
+			size_t col = 0;   // visible columns written so far
+			size_t i = 0;
+			while (i < s.size() && col < (size_t)w)
+			{
+				unsigned char c = static_cast<unsigned char>(s[i]);
+				if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
+				{
+					// Parse the CSI sequence: parameters then a final byte.
+					i += 2;
+					std::string params;
+					while (i < s.size() && s[i] < 0x40)
+					{
+						params.push_back(s[i]);
+						++i;
+					}
+					if (i < s.size())
+					{
+						char fin = s[i];
+						++i;
+						apply_sgr(params, fin, curAttr, defAttr);
+					}
+					continue;
+				}
+				// One codepoint -> one column (UTF-8 decoded).
+				size_t seqLen = 1;
+				if ((c & 0xE0) == 0xC0) seqLen = 2;
+				else if ((c & 0xF0) == 0xE0) seqLen = 3;
+				else if ((c & 0xF8) == 0xF0) seqLen = 4;
+				if (i + seqLen > s.size())
+					break; // truncated sequence: drop it
+				WCHAR ch = decode_utf8(s.data() + i, seqLen);
+				if (ch != 0)
+				{
+					size_t idx = (size_t)used * (size_t)w + col;
+					chars[idx] = ch;
+					attrs[idx] = curAttr;
+				}
+				++col;
+				i += seqLen;
+			}
+			// Remaining columns on this row keep the default attr (spaces).
 		}
-		while (used < h)
-		{
-			frame.append((size_t)w, ' ');
-			used++;
-		}
-		for (int i = 0; i < used; ++i)
-			frame += (i + 1 < used) ? "\r\n" : "\r";
 
 		log_console_state("draw");
-		fwrite(frame.data(), 1, frame.size(), stdout);
-		fflush(stdout);
-		// Force the terminal window to repaint from the (now-correct) screen
-		// buffer. conhost/Windows Terminal do not always repaint after a VT write:
-		// the buffer is updated but the WINDOW keeps showing stale/blank content
-		// until some event (a keypress) triggers a redraw — the "frame appears then
-		// disappears / only redraws on change" symptom. Toggling the window
-		// rectangle by one column forces a full repaint without changing content.
+		DWORD written = 0;
+		DWORD nattr = 0;
+		WriteConsoleOutputCharacterW(h, chars.data(), (DWORD)chars.size(), origin, &written);
+		WriteConsoleOutputAttribute(h, attrs.data(), (DWORD)attrs.size(), origin, &nattr);
+
+		// Force the terminal window to repaint from the screen buffer.
 		force_repaint();
 	}
 
 private:
+	// Interpret one CSI sequence (parameters + final byte) as an SGR change and
+	// update `cur`. Only the subsets the screens use are handled: m (bold), 2
+	// (dim/faint), 0 (reset), 30-37 / 90-97 (foreground), 40-47 / 100-107
+	// (background). Unknown sequences leave the attributes unchanged.
+	static void apply_sgr(const std::string& params, char fin, WORD& cur, WORD defAttr)
+	{
+		if (fin != 'm')
+			return; // ignore non-SGR CSI sequences
+		// Split parameters on ';'.
+		std::vector<int> vals;
+		size_t pos = 0;
+		while (pos <= params.size())
+		{
+			size_t nxt = params.find(';', pos);
+			std::string tok = (nxt == std::string::npos) ? params.substr(pos) : params.substr(pos, nxt - pos);
+			if (!tok.empty())
+			{
+				int v = 0;
+				for (char c : tok)
+				{
+					if (c >= '0' && c <= '9') v = v * 10 + (c - '0');
+				}
+				vals.push_back(v);
+			}
+			if (nxt == std::string::npos) break;
+			pos = nxt + 1;
+		}
+		if (vals.empty()) vals.push_back(0);
+		for (int v : vals)
+		{
+			if (v == 0)       cur = defAttr;                       // reset
+			else if (v == 1)  cur |= FOREGROUND_INTENSITY;         // bold
+			else if (v == 2)  cur &= (WORD)~FOREGROUND_INTENSITY;  // dim
+			else if (v >= 30 && v <= 37) cur = (WORD)((cur & ~7) | (v - 30 + 1)); // fg
+			else if (v >= 90 && v <= 97) cur = (WORD)((cur & ~7) | (v - 90 + 8)); // bright fg
+			else if (v >= 40 && v <= 47) cur = (WORD)((cur & ~0x70) | ((v - 40 + 1) << 4)); // bg
+			else if (v >= 100 && v <= 107) cur = (WORD)((cur & ~0x70) | ((v - 100 + 8) << 4)); // bright bg
+		}
+	}
+
+	// Decode a UTF-8 sequence of `len` bytes into a wchar_t (0 on failure).
+	static WCHAR decode_utf8(const char* p, size_t len)
+	{
+		unsigned char b0 = static_cast<unsigned char>(p[0]);
+		if (len == 1)
+			return (WCHAR)b0;
+		if (len == 2)
+		{
+			unsigned char b1 = static_cast<unsigned char>(p[1]);
+			if ((b0 & 0xE0) != 0xC0 || (b1 & 0xC0) != 0x80) return 0;
+			return (WCHAR)(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+		}
+		if (len == 3)
+		{
+			unsigned char b1 = static_cast<unsigned char>(p[1]);
+			unsigned char b2 = static_cast<unsigned char>(p[2]);
+			if ((b0 & 0xF0) != 0xE0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return 0;
+			return (WCHAR)(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
+		}
+		if (len == 4)
+		{
+			unsigned char b1 = static_cast<unsigned char>(p[1]);
+			unsigned char b2 = static_cast<unsigned char>(p[2]);
+			unsigned char b3 = static_cast<unsigned char>(p[3]);
+			if ((b0 & 0xF8) != 0xF0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return 0;
+			WCHAR cp = (WCHAR)(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F));
+			if (cp > 0xFFFF) return 0; // no surrogate pairs in our screens
+			return cp;
+		}
+		return 0;
+	}
+
 	// Force a full window repaint by nudging the console window rectangle. This is
 	// the reliable Windows mechanism for "buffer is correct but window shows blank".
 	void force_repaint()
