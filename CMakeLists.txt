@@ -111,8 +111,11 @@ target_include_directories(kraken_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 add_executable(kraken_oracle_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kraken_oracle_test.cpp")
 target_include_directories(kraken_oracle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_executable(pkg_inner_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pkg_inner_test.cpp")
+target_include_directories(pkg_inner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test pkg_inner_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()
