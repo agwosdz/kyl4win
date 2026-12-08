@@ -3107,7 +3107,7 @@ int main()
 	if (showHelp || pos.empty())
 	{
 		fprintf(showHelp ? stdout : stderr,
-		        "usage: %s <in.zar | in.exfat | in.ffpfsc | in.ffpkg | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
+		        "usage: %s <in.zar | in.exfat | in.ffpfsc | in.ffpkg | in.pkg | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
 		        "       %s --batch <input1> <input2> ... [flags]         (convert many inputs)\n"
 		        "options:\n"
 		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
@@ -3124,8 +3124,10 @@ int main()
 		        "\n"
 		        "output naming (when [out.lz4.zar] is omitted):\n"
 		        "  file input   -> <input filename with its extension replaced by .lz4.zar>\n"
-		        "                 (.zar/.exfat/.lz4.zar stripped; e.g. GAME.zar -> GAME.lz4.zar)\n"
+		        "                 (.zar/.exfat/.ffpfsc/.ffpkg/.pkg/.lz4.zar stripped; e.g. GAME.zar -> GAME.lz4.zar)\n"
 		        "  folder input -> <folder name>.lz4.zar  (next to the folder)\n"
+		        "  .pkg input   -> converted when the package carries an inner game image;\n"
+		        "                 metadata-only packages are inspected (nothing to pack)\n"
 		        "The resolved output path is always printed before conversion starts.\n"
 		        "\n"
 		        "Tip: you can also drag and drop a .zar / .exfat file or game folder onto kyl4conv.exe.\n",
