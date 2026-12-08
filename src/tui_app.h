@@ -581,6 +581,21 @@ private:
 	static constexpr int kLevelMax = 12;
 
 	// ---- directory listing ----
+	// Hidden/system directories that are never useful conversion inputs and must
+	// not be listed in the browser (e.g. $RECYCLE.BIN at a drive root, $Recycle.Bin
+	// on older systems, System Volume Information). Comparison is case-insensitive
+	// because Windows filenames are case-insensitive.
+	static bool is_hidden_system_dir(const std::wstring& name)
+	{
+		if (name.size() == 12 && _wcsnicmp(name.c_str(), L"$RECYCLE.BIN", 12) == 0)
+			return true;
+		if (name.size() == 12 && _wcsnicmp(name.c_str(), L"$Recycle.Bin", 12) == 0)
+			return true;
+		if (name.size() == 24 && _wcsnicmp(name.c_str(), L"System Volume Information", 24) == 0)
+			return true;
+		return false;
+	}
+
 	void refresh()
 	{
 		m_entries.clear();
@@ -608,14 +623,17 @@ private:
 			e.name = it->path().filename();
 			std::error_code sec;
 			e.isDir = it->is_directory(sec);
-			if (!e.isDir)
+			if (e.isDir)
 			{
-				e.size = it->is_regular_file(sec) ? it->file_size(sec) : 0;
-				e.tag = type_tag(it->path(), false);
+				// Never list hidden/system directories (recycle bin etc.).
+				if (is_hidden_system_dir(e.name))
+					continue;
+				e.tag = "folder";
 			}
 			else
 			{
-				e.tag = "folder";
+				e.size = it->is_regular_file(sec) ? it->file_size(sec) : 0;
+				e.tag = type_tag(it->path(), false);
 			}
 			(e.isDir ? dirs : files).push_back(e);
 		}
