@@ -60,6 +60,10 @@
 namespace fs = std::filesystem;
 using namespace _ZARCHIVE;
 
+// The output archive path resolved by the most recent convert_one() call. Declared extern in
+// tui_app.h so the Results screen can show the actual archive filename.
+std::wstring tui_app::g_lastOutputPath;
+
 static constexpr size_t BS = COMPRESSED_BLOCK_SIZE;
 static constexpr uint64_t BATCH = 2048; // 128 MiB uncompressed per batch
 
@@ -2906,6 +2910,9 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 	std::wstring outPath = explicitOut.empty()
 	                        ? derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2, isPkg)
 	                        : explicitOut;
+	// Record the resolved output path so the TUI Results screen can show the actual archive
+	// filename (the engine's convert_one is the single place the output path is decided).
+	tui_app::g_lastOutputPath = outPath;
 	// Announce the resolved output path so the user always knows where the
 	// archive will be written.
 	{

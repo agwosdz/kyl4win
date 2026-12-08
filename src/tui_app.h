@@ -48,6 +48,11 @@ namespace tui_app
 
 namespace fs = std::filesystem;
 
+// The output archive path resolved by the most recent convert_one() call, set by the engine
+// (kyl4conv.cpp) after each conversion. The Results screen shows it so the user sees the actual
+// archive filename rather than a generic placeholder. Empty when nothing was converted.
+extern std::wstring g_lastOutputPath;
+
 // ---- diagnostics ----------------------------------------------------------------
 //
 // When the TUI dies ("briefly appears then disappears"), the window usually closes
@@ -576,6 +581,7 @@ private:
 	int m_lastRc = 0;
 	std::string m_lastMsg;
 	std::vector<std::pair<std::string, int>> m_results; // (input name, rc) per batch item
+	std::vector<std::string> m_resultOutputs;           // resolved output archive path per batch item (empty when not converted)
 
 	static constexpr int kLevelMin = 2;
 	static constexpr int kLevelMax = 12;
@@ -878,12 +884,15 @@ private:
 		m_screen.exit();
 		int nth = (m_threads <= 0) ? hw : m_threads;
 		m_results.clear();
+		m_resultOutputs.clear();
 		int okCount = 0, inspectCount = 0;
 		for (const auto& sel : m_selected)
 		{
 			status::phase("Converting: " + w2u(sel));
+			g_lastOutputPath.clear();
 			int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
 			m_results.emplace_back(w2u(sel), rc);
+			m_resultOutputs.push_back(rc == 0 ? w2u(g_lastOutputPath) : std::string());
 			if (rc == 0)
 				okCount++;
 			else if (rc == 4)
@@ -959,9 +968,11 @@ private:
 			lines.push_back(" " + std::string(status::c_green()) + "OK" + status::c_reset() + "  " + m_lastMsg);
 		else
 			lines.push_back(" " + std::string(status::c_red()) + "FAIL" + status::c_reset() + "  " + m_lastMsg);
-		// Per-item results (batch): one line each, OK/INSPECTED/FAIL + the input name.
-		for (const auto& [name, rc] : m_results)
+		// Per-item results (batch): one line each, OK/INSPECTED/FAIL + the input name,
+		// and for converted items the resolved output archive on the following line.
+		for (size_t i = 0; i < m_results.size(); i++)
 		{
+			const auto& [name, rc] = m_results[i];
 			std::string mark;
 			if (rc == 0)
 				mark = line_of(status::c_green(), "OK", status::c_reset());
@@ -970,14 +981,9 @@ private:
 			else
 				mark = line_of(status::c_red(), "FAIL", status::c_reset());
 			lines.push_back(line_of("   ", mark, "  ", name));
+			if (rc == 0 && i < m_resultOutputs.size() && !m_resultOutputs[i].empty())
+				lines.push_back(line_of("     ", status::c_dim(), "-> ", status::c_reset()) + m_resultOutputs[i]);
 		}
-		// Only show the output-archive hint when something was actually converted;
-		// an inspected-only package (rc == 4) produces no archive.
-		bool anyConverted = false;
-		for (const auto& [name, rc] : m_results)
-			if (rc == 0) { anyConverted = true; break; }
-		if (anyConverted)
-			lines.push_back(" " + std::string(status::c_dim()) + "Output archive: <input name>.lz4.zar" + status::c_reset());
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
 		m_screen.draw(lines);
