@@ -690,7 +690,7 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"Up/Down move · Space toggle · Enter convert selection · Esc/Backspace up · q quit", status::c_reset()));
+				"Up/Down move · Space toggle (optional) · Enter/S convert hovered · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
 
@@ -724,14 +724,17 @@ private:
 				else
 					return true; // at root, Esc quits
 			}
-			else if (k.key == Key::Enter)
+			else if (k.key == Key::Enter || (k.key == Key::Char && (k.ch == L's' || k.ch == L'S')))
 			{
+				// Enter (or S) converts. If nothing has been toggled in with Space,
+				// the item under the cursor is used as the selection — hovering IS
+				// selecting, so the user never has to press Space first.
 				if (m_entries.empty())
 					continue;
 				const Entry& e = m_entries[m_cursor];
 				if (!m_selected.empty())
 				{
-					// A selection exists: Enter converts the whole selection.
+					// A selection exists: convert the whole selection.
 					m_mode = Mode::Options;
 					m_optFocus = 0;
 					return false;
@@ -739,21 +742,24 @@ private:
 				if (e.isParent)
 				{
 					go_up();
+					continue;
 				}
-				else if (e.isDir)
+				if (e.isDir && k.key == Key::Enter)
 				{
+					// Enter on a directory with no selection: navigate into it.
+					// (S on a directory still defaults to selecting it, since S is
+					// explicitly the "convert what I'm pointing at" key.)
 					m_cwd = m_cwd / e.name;
 					refresh();
+					continue;
 				}
-				else
-				{
-					// No selection: Enter selects just this file.
-					m_selected.clear();
-					m_selected.push_back(m_cwd / e.name);
-					m_mode = Mode::Options;
-					m_optFocus = 0;
-					return false;
-				}
+				// No selection: default to the item under the cursor (file, or a
+				// directory when S was pressed).
+				m_selected.clear();
+				m_selected.push_back(m_cwd / e.name);
+				m_mode = Mode::Options;
+				m_optFocus = 0;
+				return false;
 			}
 			else if (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q'))
 				return true;
