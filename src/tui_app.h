@@ -114,13 +114,8 @@ struct KeyEvent
 // Blocking read of one key press. Arrow keys / Enter / Esc / Backspace / Tab are
 // translated; printable characters come back as Key::Char with the UTF-16 code.
 // Non-key events (mouse, window-buffer resizes) and key-up records are skipped.
-//
-// Important: MOUSE_EVENT records are deliberately NOT skipped silently. With
-// QuickEdit/Mark mode enabled (the Windows console default), a single click or
-// any mouse activity starts a text selection, which freezes the screen and
-// hides the cursor — the "frame appeared then disappeared" symptom. We log
-// mouse/resize events and, on a ReadConsoleInputW failure, log the error so the
-// freeze is diagnosable instead of silent.
+// QuickEdit/Mark mode is disabled on entry (see disable_quick_edit) so a stray
+// click cannot start a text selection that freezes the screen.
 inline KeyEvent read_key()
 {
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
@@ -133,18 +128,8 @@ inline KeyEvent read_key()
 			tui_log("read_key: ReadConsoleInputW FAILED err=" + std::to_string(GetLastError()));
 			return {Key::None, 0};
 		}
-		if (ir.EventType == MOUSE_EVENT)
-		{
-			tui_log("read_key: MOUSE_EVENT (selection/mark mode?) button=" +
-			        std::to_string(ir.Event.MouseEvent.dwButtonState) +
-			        " flags=0x" + std::to_string(ir.Event.MouseEvent.dwEventFlags));
-			continue;
-		}
 		if (ir.EventType != KEY_EVENT)
-		{
-			tui_log("read_key: event type=" + std::to_string(ir.EventType) + " (ignored)");
-			continue;
-		}
+			continue; // mouse / window-buffer-size / menu events: not keyboard input
 		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
 		if (!k.bKeyDown)
 			continue; // ignore key-up records
@@ -347,7 +332,6 @@ public:
 			// Remaining columns on this row keep the default attr (spaces).
 		}
 
-		log_console_state("draw");
 		DWORD written = 0;
 		DWORD nattr = 0;
 		WriteConsoleOutputCharacterW(h, chars.data(), (DWORD)chars.size(), origin, &written);
@@ -454,134 +438,6 @@ private:
 		}
 	}
 
-	// Log the live console geometry/mode at draw time (diagnostic for the
-	// "appears then disappears" rendering bug).
-	void log_console_state(const char* where)
-	{
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		DWORD mode = 0;
-		GetConsoleMode(h, &mode);
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (GetConsoleScreenBufferInfo(h, &info))
-		{
-			tui_log(std::string(where) + ": buffer=" + std::to_string(info.dwSize.X) + "x" +
-			        std::to_string(info.dwSize.Y) + " window=" +
-			        std::to_string(info.srWindow.Right - info.srWindow.Left + 1) + "x" +
-			        std::to_string(info.srWindow.Bottom - info.srWindow.Top + 1) +
-			        " top=(" + std::to_string(info.srWindow.Left) + "," + std::to_string(info.srWindow.Top) + ")" +
-			        " cursor=(" + std::to_string(info.dwCursorPosition.X) + "," + std::to_string(info.dwCursorPosition.Y) + ")" +
-			        " mode=0x" + std::to_string(mode));
-		}
-		else
-		{
-			tui_log(std::string(where) + ": GetConsoleScreenBufferInfo FAILED err=" + std::to_string(GetLastError()));
-		}
-	}
-
-	// Number of printable columns in `s`, ignoring ANSI escape sequences
-	// Number of printable columns in `s`, ignoring ANSI escape sequences
-	// (ESC [ ... final-byte) and counting each UTF-8 codepoint as one column.
-	static size_t visible_width(const std::string& s)
-	{
-		size_t cols = 0;
-		size_t i = 0;
-		while (i < s.size())
-		{
-			unsigned char c = static_cast<unsigned char>(s[i]);
-			if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
-			{
-				// Skip the escape sequence: ESC [ parameter bytes (0x30-0x3F)
-				// and intermediate bytes (0x20-0x2F), up to a final byte (0x40-0x7E).
-				i += 2;
-				while (i < s.size() && (s[i] < 0x40))
-					++i;
-				if (i < s.size())
-					++i; // consume the final byte
-				continue;
-			}
-			if ((c & 0x80) == 0)
-			{
-				++cols; // ASCII
-				++i;
-			}
-			else if ((c & 0xE0) == 0xC0)
-			{
-				++cols; ++i; // 2-byte sequence (skip continuations below)
-				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-					++i;
-			}
-			else if ((c & 0xF0) == 0xE0)
-			{
-				++cols; ++i;
-				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-					++i;
-			}
-			else if ((c & 0xF8) == 0xF0)
-			{
-				++cols; ++i;
-				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-					++i;
-			}
-			else
-			{
-				++i; // stray continuation/invalid byte: skip, count nothing
-			}
-		}
-		return cols;
-	}
-
-	// Truncate `s` to at most `max` VISIBLE columns, never landing inside an
-	// ANSI escape sequence or splitting a UTF-8 codepoint. ANSI sequences that
-	// begin before the cut are kept (so color state stays balanced); printable
-	// content past the cut is dropped.
-	static std::string clip_visible(const std::string& s, size_t max)
-	{
-		if (visible_width(s) <= max)
-			return s;
-		std::string out;
-		out.reserve(s.size());
-		size_t cols = 0;
-		size_t i = 0;
-		while (i < s.size())
-		{
-			unsigned char c = static_cast<unsigned char>(s[i]);
-			if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
-			{
-				// Always pass escape sequences through (they don't take columns).
-				size_t start = i;
-				i += 2;
-				while (i < s.size() && (s[i] < 0x40))
-					++i;
-				if (i < s.size())
-					++i;
-				out.append(s, start, i - start);
-				continue;
-			}
-			if (cols >= max)
-				break; // no more room for printable content
-			if ((c & 0x80) == 0)
-			{
-				out.push_back(s[i]);
-				++cols;
-				++i;
-			}
-			else
-			{
-				// Multi-byte codepoint: copy it whole if it fits.
-				size_t seqLen = 1;
-				if ((c & 0xE0) == 0xC0) seqLen = 2;
-				else if ((c & 0xF0) == 0xE0) seqLen = 3;
-				else if ((c & 0xF8) == 0xF0) seqLen = 4;
-				if (i + seqLen > s.size())
-					break; // truncated sequence at the end: drop it
-				out.append(s, i, seqLen);
-				++cols;
-				i += seqLen;
-			}
-		}
-		return out;
-	}
-
 	bool m_in = false;
 	bool m_first = true;
 };
@@ -671,30 +527,20 @@ public:
 	// Returns 0 on quit.
 	int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
-		tui_log("run: start");
 		m_screen.enter();
-		tui_log("run: screen entered");
 		m_cwd = fs::current_path();
-		tui_log("run: cwd=" + m_cwd.string());
 		refresh();
-		tui_log("run: refresh done, entries=" + std::to_string(m_entries.size()));
 		// Synthetic startup redraw: draw the first frame BEFORE the input loop
-		// blocks on read_key(), so the first screen is visible without any keypress
-		// (conhost/ConPTY may not render the initial alternate-screen content until
-		// the bytes are flushed and an event triggers a redraw).
+		// blocks on read_key(), so the first screen is visible without any keypress.
 		{
 			std::vector<std::string> boot;
 			boot.push_back(std::string(status::c_bold()) + "kyl4conv" + status::c_reset());
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
-			tui_log("run: boot frame drawn");
 		}
 		while (!m_quit)
 		{
 			bool quit = false;
-			tui_log("loop: mode=" + std::string(m_mode == Mode::Browse ? "Browse" :
-			                            m_mode == Mode::Options ? "Options" :
-			                            m_mode == Mode::Confirm ? "Confirm" : "Results"));
 			switch (m_mode)
 			{
 			case Mode::Browse:  quit = browse();  break;
@@ -705,7 +551,6 @@ public:
 			if (quit || m_quit)
 				break;
 		}
-		tui_log("run: exiting loop");
 		m_screen.exit();
 		return 0;
 	}
@@ -796,13 +641,9 @@ private:
 	{
 		int h = m_screen.height();
 		int listH = std::max(3, h - 6);
-		tui_log("browse: enter h=" + std::to_string(h) + " listH=" + std::to_string(listH) +
-		        " entries=" + std::to_string(m_entries.size()));
 
 		for (;;)
 		{
-			tui_log("browse: frame cursor=" + std::to_string(m_cursor) +
-			        " scroll=" + std::to_string(m_scroll) + " selected=" + std::to_string(m_selected.size()));
 			// Keep the cursor visible.
 			if (m_cursor < m_scroll)
 				m_scroll = m_cursor;
@@ -851,10 +692,8 @@ private:
 				"Up/Down move · Space toggle · Enter convert selection · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
-			tui_log("browse: frame drawn, waiting for key");
 
 			KeyEvent k = read_key();
-			tui_log("browse: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch));
 			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
 			else if (k.key == Key::Char && k.ch == L' ')
