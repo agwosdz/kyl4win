@@ -2605,10 +2605,10 @@ int main()
 		else
 			pos.push_back(a);
 	}
-	// Interactive TUI mode: `--tui` with no positional arguments launches the
-	// full-screen app (file browser -> options -> convert -> results). With a
-	// positional input, --tui keeps its previous meaning (dashboard progress).
-	if (g_tui && pos.empty() && !showHelp)
+	// Launch the interactive TUI app (file browser -> options -> convert -> results).
+	// Shared by `--tui` with no args and the no-args "start the TUI?" prompt. Returns
+	// the process exit code, or -1 when there is no console (caller falls back to CLI).
+	auto launchTui = [&]() -> int
 	{
 		int hw = defaultThreads;
 		auto convertFn = [hw](const std::wstring& in, int lvl, int nth, bool verify, bool delSource) -> int
@@ -2630,7 +2630,15 @@ int main()
 			}
 			return rc;
 		};
-		int rc = tui_app::run(convertFn);
+		return tui_app::run(convertFn);
+	};
+
+	// Interactive TUI mode: `--tui` with no positional arguments launches the
+	// full-screen app. With a positional input, --tui keeps its previous meaning
+	// (dashboard progress).
+	if (g_tui && pos.empty() && !showHelp)
+	{
+		int rc = launchTui();
 		if (rc == 100)
 		{
 			// No console: fall through to the CLI (usage + exit 2 below).
@@ -2676,6 +2684,31 @@ int main()
 		        "Tip: you can also drag and drop a .zar / .exfat file or game folder onto kyl4conv.exe.\n",
 		        wide_to_utf8(wargv[0]).c_str(), wide_to_utf8(wargv[0]).c_str(),
 		        (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
+
+		// No arguments and not an explicit --help: offer to launch the interactive
+		// TUI app, with Y as the default (just press Enter). Only offered when stdout
+		// is a real console, so piped/redirected runs stay non-interactive.
+		if (!showHelp && status::g_isTty)
+		{
+			printf("\nStart the interactive TUI app? [Y/n]: ");
+			fflush(stdout);
+			char ans[16]{};
+			if (!fgets(ans, sizeof(ans), stdin) || ans[0] == 'y' || ans[0] == 'Y' || ans[0] == '\n' || ans[0] == '\r')
+			{
+				int rc = launchTui();
+				if (rc == 100)
+				{
+					fprintf(stderr, "The TUI needs an interactive console; use the CLI instead.\n");
+					LocalFree(wargv);
+					return 2;
+				}
+				if (rc != 0)
+					pauseIfOwnConsole();
+				LocalFree(wargv);
+				return rc == 3 ? 3 : 0;
+			}
+			// Answered n: fall through to the pause + usage exit below.
+		}
 		LocalFree(wargv);
 		if (!showHelp)
 			pauseIfOwnConsole();
