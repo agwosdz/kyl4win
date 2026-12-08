@@ -31,8 +31,19 @@ kyl4conv.exe <in.zar | in.exfat | in.ffpfsc | in.ffpkg | .pkg | cartella> [out.l
 | `hc_level=N` | Livello compressione LZ4-HC (`2..12`, default `6`; più alto = rapporto migliore, più lento). Fuori range = errore. |
 | `threads=N\|auto` | Thread di compressione (default: tutti i thread hardware della CPU; `auto`/`default` equivale al default). |
 | `--no-verify` | Salta la verifica di integrità SHA-256 dell'input e i round-trip di verifica per blocco (più veloce, meno sicuro). |
-| `--tui` | Dashboard a schermo intero (buffer alternativo, resize-safe) invece della barra a riga singola; inattiva se l'output non è una console (piping/redirect invariati). |
+| `--tui` | Due modalità: **senza argomenti** avvia l'applicazione TUI interattiva (browser file → opzioni → conversione → risultati); **con un input** mostra la dashboard di avanzamento a schermo intero invece della barra a riga singola. In entrambi i casi è inattiva se l'output non è una console (piping/redirect invariati). |
 | `--help`, `-h`, `/?` | Mostra l'uso. |
+
+### Applicazione TUI interattiva
+
+`kyl4conv.exe --tui` (senza argomenti) apre un'applicazione a schermo intero guidata da tastiera:
+
+1. **Browser** — sfoglia le cartelle e scegli l'input (cartella, `.zar`, `.exfat`, `.ffpfsc`, `.ffpkg`, `.pkg`). Le directory sono elencate per prime, poi i file con dimensione e tipo. Frecce per navigare, Invio per aprire/selezionare, Esc/Backspace per risali, `q` per uscire.
+2. **Opzioni** — imposta `hc_level` (Frecce sinistra/destra), i thread (`auto` o un numero) e la verifica on/off. Invio per continuare, Esc per tornare al browser.
+3. **Conferma** — riepilogo del piano; Invio avvia la conversione (l'app esce dal buffer alternativo e il motore stampa il suo avanzamento sulla console normale), Esc per tornare alle opzioni.
+4. **Risultati** — esito (OK/FAIL) e come continuare; un tasto per tornare al browser, `q` per uscire.
+
+L'app non si attiva se stdout non è una console reale (output redirectato/piping): in quel caso `--tui` senza argomenti stampa un avviso e chiede di usare la CLI.
 
 - **Nome dell'output** (quando `[out.lz4.zar]` è omesso): il percorso risolto è sempre stampato prima dell'avvio della conversione (`Output: ...`).
   - Input file → nome del file di input con l'estensione sostituita da `.lz4.zar` (`.zar`, `.exfat`, `.ffpfsc`, `.ffpkg` rimossi; `.lz4.zar` esiste già = invariato). Se il file esiste già viene chiesto conferma di overwrite.
@@ -75,7 +86,8 @@ Tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici), comp
 - **Reader nativi C++** per ciascun formato, header-only e senza dipendenze: `exfat.h` (exFAT: FAT chain, entry set 0x85/0xC0/0xC1), `ffpfsc.h` (PFS + PFSC zlib), `ufs2.h` (UFS2/FFPKG, albero di puntatori FFS), `pkg.h` (struttura `.pkg`: FIH/CNT, ispezione CLI). Ognuno è random-access e progettuale a feed del pipeline blocco-per-blocco, senza scompattare l'intera immagine.
 - **Pipeline streaming LZ4-HC/KYL4**: i byte dei file vengono streammati in batches da 2048 blocchi da 64 KiB (128 MiB) attraverso un `BatchReader` con anello a 2 slot (prefetch asincro), compressi con LZ4-HC su thread multipli (`lz4_compress_blocks`), opzionalmente round-trip verificati, e scritti come ZArchive KYL4 (`WinOutWriter`: offset records, name table, file tree BFS, footer con hash SHA-256 d'integrità).
 - **Dipendenze vendored** (`third_party/`): zstd, lz4/lz4hc, miniz (sottoinsieme DEFLATE zlib per i blocchi PFSC), zarchive (reader/writer KYL4 + SHA-256).
-- **Status/progress** (`status.h` + `tui.h`): righe di fase colorate e barra di avanzamento live (throughput + ETA) quando l'output è una console reale; fallback a righe plain quando redirectata. `--tui` attivla una dashboard a schermo intero (buffer alternativo VT) che replica gli aggiornamenti per batch.
+- **Status/progress** (`status.h` + `tui.h`): righe di fase colorate e barra di avanzamento live (throughput + ETA) quando l'output è una console reale; fallback a righe plain quando redirectata. `--tui` con un input attiva una dashboard a schermo intero (buffer alternativo VT) che replica gli aggiornamenti per batch.
+- **App TUI interattiva** (`tui_app.h`): `--tui` senza argomenti apre un'applicazione a schermo intero guidata da tastiera (browser file → opzioni → conversione → risultati) che incapsula il motore di conversione esistente; si disattiva automaticamente se stdout non è una console.
 - **Crittografia `.pkg`** (`pkg_crypto.h`): primitive CNG di Windows (SHA3-256, HMAC-SHA256, AES-128) e la key ladder EKPFS/XTS per l'immagine PFS esterna dei debug package; testata con vettori NIST/RFC/FIPS in `tests/pkg_crypto_test.cpp`.
 
 ## Ricompilazione

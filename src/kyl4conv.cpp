@@ -24,6 +24,7 @@
 #include "sha_256.h"
 #include "status.h"
 #include "tui.h"
+#include "tui_app.h"
 #include "exfat.h"
 #include "ffpfsc.h"
 #include "ufs2.h"
@@ -2355,6 +2356,60 @@ int main()
 		else
 			pos.push_back(a);
 	}
+	// Interactive TUI mode: `--tui` with no positional arguments launches the
+	// full-screen app (file browser -> options -> convert -> results). With a
+	// positional input, --tui keeps its previous meaning (dashboard progress).
+	if (g_tui && pos.empty() && !showHelp)
+	{
+		int hw = defaultThreads;
+		auto convertFn = [hw](const std::wstring& in, int lvl, int nth, bool verify) -> int
+		{
+			ConvertOptions o;
+			o.verify = verify;
+			std::error_code ec;
+			bool isDir = fs::is_directory(in, ec);
+			bool isFile = !isDir && fs::is_regular_file(in, ec);
+			if (!isDir && !isFile)
+			{
+				status::fail("input not found: " + wide_to_utf8(in));
+				return 1;
+			}
+			bool isExfat = false, isFfpfsc = false, isUfs2 = false, isPkg = false;
+			if (isFile)
+			{
+				isExfat = is_exfat_image(in);
+				if (!isExfat) isFfpfsc = is_ffpfsc_image(in);
+				if (!isExfat && !isFfpfsc) isUfs2 = is_ufs2_image(in);
+				if (!isExfat && !isFfpfsc && !isUfs2) isPkg = is_pkg_image(in);
+			}
+			if (isPkg)
+				return inspect_pkg(in);
+			std::wstring out = derive_default_output(in, isDir, isExfat, isFfpfsc, isUfs2);
+			status::phase("Output: " + wide_to_utf8(out));
+			if (isDir)
+				return pack_dir(in, out, lvl, nth, o);
+			if (isExfat)
+				return pack_exfat(in, out, lvl, nth, o);
+			if (isFfpfsc)
+				return pack_ffpfsc(in, out, lvl, nth, o);
+			if (isUfs2)
+				return pack_ufs2(in, out, lvl, nth, o);
+			return convert_zar(in, out, lvl, nth, o);
+		};
+		int rc = tui_app::run(convertFn);
+		if (rc == 100)
+		{
+			// No console: fall through to the CLI (usage + exit 2 below).
+			fprintf(stderr, "--tui requires an interactive console; use the CLI instead.\n");
+			fprintf(stderr, "usage: %s <input> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n",
+			        wide_to_utf8(wargv[0]).c_str());
+			LocalFree(wargv);
+			return 2;
+		}
+		LocalFree(wargv);
+		return 0;
+	}
+
 	if (showHelp || pos.empty())
 	{
 		fprintf(showHelp ? stdout : stderr,
