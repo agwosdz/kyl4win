@@ -200,6 +200,10 @@ private:
 	bool ReadAt(uint64_t byteOffset, void* buf, size_t n);
 	// Byte offset of a cluster's first byte in the image.
 	uint64_t clusterByteOffset(uint32_t cluster) const;
+	// True if `cluster` is a valid, FAT-addressable cluster number [2, ClusterCount+1].
+	bool clusterInRange(uint32_t cluster) const;
+	// Bounds-checked FAT entry fetch; returns false if `cluster` is out of range.
+	bool fatAt(uint32_t cluster, uint32_t* out) const;
 
 	bool ParseBootSector(std::string* err);
 	bool LoadFat(std::string* err);
@@ -318,9 +322,37 @@ inline bool Reader::ParseBootSector(std::string* err)
 		if (err) *err = "invalid sectors-per-cluster shift";
 		return false;
 	}
-	if (m_boot.rootDirCluster < 2 || m_boot.clusterCount == 0)
+	if (m_boot.clusterCount == 0)
+	{
+		if (err) *err = "invalid cluster count";
+		return false;
+	}
+	if (m_boot.rootDirCluster < 2 || m_boot.rootDirCluster > m_boot.clusterCount + 1)
 	{
 		if (err) *err = "invalid root directory cluster or cluster count";
+		return false;
+	}
+	if (m_boot.numberOfFats != 1 && m_boot.numberOfFats != 2)
+	{
+		if (err) *err = "invalid NumberOfFats " + std::to_string(m_boot.numberOfFats);
+		return false;
+	}
+	if (m_boot.fatLength == 0)
+	{
+		if (err) *err = "invalid FAT length";
+		return false;
+	}
+	// Keep all sector arithmetic in 64 bits and reject anything that would overflow
+	// or wrap. The heap must start after the FAT region and end within the volume.
+	auto fits64 = [](uint64_t v) { return v <= 0x7FFFFFFFFFFFFFFFull; };
+	uint64_t heapStartSector = m_boot.partitionOffset + m_boot.clusterHeapOffset;
+	uint64_t fatEndSector = m_boot.partitionOffset + m_boot.fatOffset +
+	                        (uint64_t)m_boot.fatLength * m_boot.numberOfFats;
+	uint64_t heapSectors = (uint64_t)m_boot.clusterCount * m_boot.sectorsPerCluster();
+	if (!fits64(heapStartSector) || !fits64(heapSectors) || !fits64(heapStartSector + heapSectors) ||
+	    !fits64(fatEndSector) || heapStartSector < fatEndSector)
+	{
+		if (err) *err = "invalid FAT/cluster-heap geometry (overflow or heap overlaps FAT)";
 		return false;
 	}
 	return true;
@@ -328,14 +360,49 @@ inline bool Reader::ParseBootSector(std::string* err)
 
 inline bool Reader::LoadFat(std::string* err)
 {
-	// The active FAT starts at partitionOffset + (activeFatIsSecond ? 2*fatLength : 0) + fatOffset.
+	if (m_boot.fatLength == 0)
+	{
+		if (err) *err = "invalid FAT length";
+		return false;
+	}
+	// The active FAT starts at partitionOffset + (activeFatIsSecond ? fatLength : 0) + fatOffset.
 	uint64_t fatSector = m_boot.partitionOffset + m_boot.fatOffset;
 	if (m_boot.activeFatIsSecond())
 		fatSector += (uint64_t)m_boot.fatLength; // second FAT (TexFAT)
 	uint64_t fatBytes = (uint64_t)m_boot.fatLength * m_boot.bytesPerSector();
+	// Sanity caps: the FAT cannot hold more entries than clusters (plus the two
+	// header entries), and the fat array must fit comfortably in memory.
+	uint64_t maxFatEntries = (uint64_t)m_boot.clusterCount + 16;
+	if (fatBytes / 4 > maxFatEntries)
+	{
+		if (err) *err = "FAT size inconsistent with cluster count";
+		return false;
+	}
+	if (fatBytes > (uint64_t)1024 * 1024 * 1024)
+	{
+		if (err) *err = "FAT size unreasonably large";
+		return false;
+	}
+	if ((fatBytes % 4) != 0)
+	{
+		if (err) *err = "FAT size is not a multiple of 4";
+		return false;
+	}
+	size_t fatBytesSize = (size_t)fatBytes;
+	if (fatBytesSize != fatBytes)
+	{
+		if (err) *err = "FAT size too large for this platform";
+		return false;
+	}
 	m_fat.assign(fatBytes / 4, 0);
 	uint8_t* raw = reinterpret_cast<uint8_t*>(m_fat.data());
-	if (!ReadAt(fatSector * m_boot.bytesPerSector(), raw, fatBytes))
+	uint64_t fatByteOff = fatSector * m_boot.bytesPerSector();
+	if (fatByteOff < fatSector)
+	{
+		if (err) *err = "FAT byte offset overflows";
+		return false;
+	}
+	if (!ReadAt(fatByteOff, raw, fatBytesSize))
 	{
 		if (err) *err = "cannot read FAT";
 		return false;
@@ -349,26 +416,82 @@ inline bool Reader::LoadFat(std::string* err)
 inline uint64_t Reader::clusterByteOffset(uint32_t cluster) const
 {
 	// byte_offset(n) = (ClusterHeapOffset + (n-2)*SPC) * BPS, plus partition offset.
+	// Caller must guarantee cluster >= 2; arithmetic is checked against overflow.
 	uint64_t sector = m_boot.partitionOffset + m_boot.clusterHeapOffset +
 	                  (uint64_t)(cluster - 2) * m_boot.sectorsPerCluster();
 	return sector * (uint64_t)m_boot.bytesPerSector();
 }
 
+// True if `cluster` is a valid, FAT-addressable cluster number [2, ClusterCount+1].
+inline bool Reader::clusterInRange(uint32_t cluster) const
+{
+	return cluster >= 2 && (uint64_t)cluster <= (uint64_t)m_boot.clusterCount + 1;
+}
+
+// Fetch FAT entry `cluster` with bounds checking. Returns false if out of range.
+inline bool Reader::fatAt(uint32_t cluster, uint32_t* out) const
+{
+	if (!clusterInRange(cluster))
+		return false;
+	size_t idx = (size_t)(cluster - 2);
+	if (idx >= m_fat.size())
+		return false;
+	*out = m_fat[idx];
+	return true;
+}
+
 inline bool Reader::ReadDirectoryEntries(uint32_t cluster, uint64_t dataLength,
                                          std::vector<uint8_t>& raw, std::string* err)
 {
+	if (!clusterInRange(cluster))
+	{
+		if (err) *err = "invalid directory start cluster " + std::to_string(cluster);
+		return false;
+	}
 	// A directory's content is a flat array of 32-byte entries spanning its cluster chain.
-	size_t entryCount = (size_t)(dataLength / 32);
-	raw.resize(entryCount * 32);
-	// Read cluster by cluster.
+	// Spec limit: a directory's DataLength is <= 256 MB; cap defensively so a corrupt
+	// length cannot make us allocate an enormous buffer.
+	if (dataLength > (uint64_t)256 * 1024 * 1024)
+	{
+		if (err) *err = "directory data length unreasonably large";
+		return false;
+	}
+	uint64_t entryCountU64 = dataLength / 32;
+	if (entryCountU64 > SIZE_MAX / 32)
+	{
+		if (err) *err = "directory entry count overflow";
+		return false;
+	}
+	size_t entryCount = (size_t)entryCountU64;
+	raw.assign(entryCount * 32, 0);
+	if (raw.size() != entryCount * 32)
+	{
+		if (err) *err = "directory buffer too large";
+		return false;
+	}
+	// Read cluster by cluster, following the FAT chain.
 	uint64_t bytesLeft = dataLength;
 	uint32_t cur = cluster;
 	size_t outOff = 0;
-	while (bytesLeft > 0 && cur != kEocCluster && cur >= 2 && cur <= m_boot.clusterCount + 1)
+	// Iteration cap: a chain can never usefully span more than the whole heap,
+	// so clusterCount+2 iterations is an absolute cycle bound.
+	uint64_t iterCap = (uint64_t)m_boot.clusterCount + 2;
+	uint64_t iter = 0;
+	while (bytesLeft > 0 && cur != kEocCluster && clusterInRange(cur))
 	{
+		if (iter++ >= iterCap)
+		{
+			if (err) *err = "directory cluster chain too long (possible cycle)";
+			return false;
+		}
 		uint64_t cluOff = clusterByteOffset(cur);
 		uint64_t chunk = (uint64_t)m_boot.clusterSize();
 		if (chunk > bytesLeft) chunk = bytesLeft;
+		if (outOff + chunk > raw.size())
+		{
+			if (err) *err = "directory chain overruns entry buffer";
+			return false;
+		}
 		if (!ReadAt(cluOff, raw.data() + outOff, (size_t)chunk))
 		{
 			if (err) *err = "cannot read directory cluster chain";
@@ -378,7 +501,21 @@ inline bool Reader::ReadDirectoryEntries(uint32_t cluster, uint64_t dataLength,
 		bytesLeft -= chunk;
 		if (outOff >= raw.size())
 			break;
-		cur = m_fat[cur];
+		uint32_t next = 0;
+		if (!fatAt(cur, &next))
+		{
+			if (err) *err = "corrupt FAT at directory cluster " + std::to_string(cur);
+			return false;
+		}
+		cur = next;
+	}
+	// A well-formed directory fills its whole DataLength. If the chain ended early
+	// (EOF or bad FAT value before exhausting dataLength), the tail of `raw` is
+	// zeros; treat that as a truncated/corrupt chain rather than silently parsing it.
+	if (bytesLeft > 0)
+	{
+		if (err) *err = "directory cluster chain ended before its data length";
+		return false;
 	}
 	return true;
 }
@@ -400,17 +537,23 @@ inline bool Reader::ParseEntries(const std::vector<uint8_t>& raw, std::vector<Di
 		}
 		uint8_t secondaryCount = e[1];
 		// A valid set: primary + secondaryCount secondaries, each 32 bytes.
-		if (i + (size_t)(secondaryCount + 1) * 32 > raw.size())
+		// secondaryCount is at most 255, so (secondaryCount+1)*32 <= 8192 fits size_t.
+		if ((size_t)secondaryCount + 1 > (raw.size() - i) / 32)
 		{
 			if (err) *err = "truncated directory entry set";
 			return false;
 		}
 		if (type == kEntryTypeFile)
 		{
+			if (secondaryCount < 1)
+			{
+				if (err) *err = "file entry with no stream extension";
+				return false;
+			}
 			DirectoryEntry de;
 			de.isDirectory = (rd_u16(e + 4) & kAttrDirectory) != 0;
 			// The stream extension (0xC0) must be the first secondary.
-			const uint8_t* stream = e + 32;
+			const uint8_t* stream = raw.data() + i + 32;
 			if (stream[0] != kEntryTypeStreamExtension)
 			{
 				if (err) *err = "file entry not followed by stream extension";
@@ -419,12 +562,23 @@ inline bool Reader::ParseEntries(const std::vector<uint8_t>& raw, std::vector<Di
 			de.noFatChain = (stream[1] & kFlagNoFatChain) != 0;
 			de.size = rd_u64(stream + 8);   // ValidDataLength
 			de.firstCluster = rd_u32(stream + 20);
+			// A non-empty stream must start at a valid cluster.
+			if (de.firstCluster != 0 && !clusterInRange(de.firstCluster))
+			{
+				if (err) *err = "file entry references invalid cluster " + std::to_string(de.firstCluster);
+				return false;
+			}
+			if (de.firstCluster == 0 && de.size != 0)
+			{
+				if (err) *err = "file entry has data but no starting cluster";
+				return false;
+			}
 			// Name entries (0xC1) follow the stream extension.
 			std::u16string name;
 			size_t j = i + 64; // skip primary + stream
-			for (uint8_t s = 0; s < secondaryCount; s++)
+			for (uint8_t s = 1; s < secondaryCount; s++)
 			{
-				const uint8_t* sec = raw.data() + j + (size_t)s * 32;
+				const uint8_t* sec = raw.data() + j + (size_t)(s - 1) * 32;
 				if (sec[0] == kEntryTypeName)
 				{
 					for (int k = 0; k < 15; k++)
@@ -434,6 +588,16 @@ inline bool Reader::ParseEntries(const std::vector<uint8_t>& raw, std::vector<Di
 						name.push_back((char16_t)cu);
 					}
 				}
+			}
+			if (name.empty())
+			{
+				if (err) *err = "file entry has an empty name";
+				return false;
+			}
+			if (name.size() > 255)
+			{
+				if (err) *err = "file name exceeds 255 characters";
+				return false;
 			}
 			// Convert UTF-16 to UTF-8 (simple; BMP only, which covers exFAT names).
 			for (char16_t c : name)
@@ -537,8 +701,26 @@ inline bool Reader::Resolve(const std::string& path, DirectoryEntry* out, std::s
 
 inline bool Reader::ListDirectoryFrom(const DirectoryEntry& dir, std::vector<DirectoryEntry>& out, std::string* err)
 {
+	if (!dir.isDirectory)
+	{
+		if (err) *err = "not a directory";
+		return false;
+	}
+	if (!clusterInRange(dir.firstCluster))
+	{
+		if (err) *err = "directory references invalid starting cluster " + std::to_string(dir.firstCluster);
+		return false;
+	}
 	std::vector<uint8_t> raw;
-	uint64_t dataLength = dir.isDirectory ? dir.size : (uint64_t)m_boot.clusterSize();
+	uint64_t dataLength = dir.size;
+	// Directories with no allocation have an empty entry area (not an error).
+	if (dataLength == 0)
+	{
+		if (dir.firstCluster == 0)
+			return true;
+		if (err) *err = "directory has a starting cluster but no entry data";
+		return false;
+	}
 	if (!ReadDirectoryEntries(dir.firstCluster, dataLength, raw, err))
 		return false;
 	return ParseEntries(raw, out, err);
@@ -557,6 +739,23 @@ inline bool Reader::OpenFile(const std::string& path, FileHandle* out, std::stri
 	out->size = de.size;
 	out->firstCluster = de.firstCluster;
 	out->noFatChain = de.noFatChain;
+	if (de.noFatChain && de.firstCluster != 0 && de.size > 0)
+	{
+		// Contiguous allocation: the run of clusters from firstCluster must fit
+		// in the heap, or a read could address beyond the image.
+		uint64_t clustersNeeded = (de.size + m_boot.clusterSize() - 1) / m_boot.clusterSize();
+		if (clustersNeeded > (uint64_t)m_boot.clusterCount + 1)
+		{
+			if (err) *err = "contiguous file extends beyond the cluster heap";
+			return false;
+		}
+		uint64_t lastCluster = (uint64_t)de.firstCluster + clustersNeeded - 1;
+		if (lastCluster > (uint64_t)m_boot.clusterCount + 1)
+		{
+			if (err) *err = "contiguous file extends beyond the cluster heap";
+			return false;
+		}
+	}
 	if (!de.noFatChain && de.firstCluster != 0 && de.size > 0)
 	{
 		if (!BuildChain(*out, err))
@@ -567,16 +766,44 @@ inline bool Reader::OpenFile(const std::string& path, FileHandle* out, std::stri
 
 inline bool Reader::BuildChain(FileHandle& fh, std::string* err)
 {
+	if (!clusterInRange(fh.firstCluster))
+	{
+		if (err) *err = "file references invalid starting cluster " + std::to_string(fh.firstCluster);
+		return false;
+	}
 	fh.chain.clear();
 	uint32_t cur = fh.firstCluster;
 	uint64_t remaining = fh.size;
-	while (remaining > 0 && cur != kEocCluster && cur >= 2 && cur <= m_boot.clusterCount + 1)
+	// Iteration cap: a chain can never usefully span more than the whole heap,
+	// so clusterCount+2 iterations is an absolute cycle bound. The chain also
+	// cannot hold more entries than clusters exist.
+	uint64_t iterCap = (uint64_t)m_boot.clusterCount + 2;
+	uint64_t iter = 0;
+	while (remaining > 0 && cur != kEocCluster && clusterInRange(cur))
 	{
+		if (iter++ >= iterCap)
+		{
+			if (err) *err = "file cluster chain too long (possible cycle)";
+			return false;
+		}
 		fh.chain.push_back(cur);
 		uint64_t chunk = (uint64_t)m_boot.clusterSize();
 		if (chunk > remaining) chunk = remaining;
 		remaining -= chunk;
-		cur = m_fat[cur];
+		uint32_t next = 0;
+		if (!fatAt(cur, &next))
+		{
+			if (err) *err = "corrupt FAT at file cluster " + std::to_string(cur);
+			return false;
+		}
+		cur = next;
+	}
+	// A FAT-chained file must terminate in EOC; if data remains but the chain
+	// ended early, the FAT is corrupt/truncated.
+	if (remaining > 0)
+	{
+		if (err) *err = "file cluster chain ended before its size";
+		return false;
 	}
 	return true;
 }
@@ -589,16 +816,25 @@ inline bool Reader::ReadFile(const FileHandle& fh, uint64_t offset, void* buf, s
 	uint64_t cur = offset;
 	while (left > 0)
 	{
-		if (offset + (n - left) >= fh.size)
+		// Check against EOF without overflowing offset + (n - left).
+		uint64_t pos = offset + (n - left);
+		if (pos < offset || pos >= fh.size)
 		{
-			// Reading at/past EOF: zero-fill the remainder (exFAT semantics).
+			// Reading at/past EOF (or the position itself overflowed):
+			// zero-fill the remainder (exFAT semantics).
 			memset(p, 0, left);
 			return true;
 		}
 		if (fh.noFatChain || fh.chain.empty())
 		{
 			// Contiguous: byte offset = clusterByteOffset(firstCluster) + offset.
+			// FileHandle is a public struct, so firstCluster may not have been
+			// validated by OpenFile; re-check here before addressing the heap.
+			if (!clusterInRange(fh.firstCluster))
+				return false;
 			uint64_t abs = clusterByteOffset(fh.firstCluster) + cur;
+			if (abs < clusterByteOffset(fh.firstCluster))
+				return false; // offset addition overflowed
 			uint64_t chunk = (uint64_t)m_boot.clusterSize() - (cur % (uint64_t)m_boot.clusterSize());
 			if (chunk > left) chunk = left;
 			if (!ReadAt(abs, p, (size_t)chunk))
@@ -615,6 +851,8 @@ inline bool Reader::ReadFile(const FileHandle& fh, uint64_t offset, void* buf, s
 			if (clusterIdx >= fh.chain.size())
 				return false; // read past EOF
 			uint32_t cluster = fh.chain[clusterIdx];
+			if (!clusterInRange(cluster))
+				return false; // corrupt chain entry
 			uint64_t chunk = (uint64_t)m_boot.clusterSize() - withinCluster;
 			if (chunk > left) chunk = left;
 			if (!ReadAt(clusterByteOffset(cluster) + withinCluster, p, (size_t)chunk))

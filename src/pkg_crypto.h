@@ -290,12 +290,13 @@ public:
             for (int i = 0; i < 16; ++i)
                 xored[i] = static_cast<uint8_t>(sector[off + i] ^ etweak[i]);
 
-            uint8_t enc[16];
-            if (!data_.EncryptBlock(xored, enc))
+            uint8_t dec[16];
+            // XTS decryption: AES-DECRYPT the tweaked ciphertext with the data key.
+            if (!data_.DecryptBlock(xored, dec))
                 return false;
 
             for (int i = 0; i < 16; ++i)
-                sector[off + i] = static_cast<uint8_t>(enc[i] ^ etweak[i]);
+                sector[off + i] = static_cast<uint8_t>(dec[i] ^ etweak[i]);
 
             detail::MultiplyTweakByAlpha(etweak);
         }

@@ -123,12 +123,17 @@ public:
 
 private:
 	HANDLE m_file = INVALID_HANDLE_VALUE;
+	uint64_t m_imageSize = 0; // total image size in bytes (for bounds-checking)
 	Superblock m_sb;
 	bool m_open = false;
 	uint64_t m_fileCount = 0;
 
 	// Raw byte I/O at an absolute byte offset in the image.
 	bool ReadAt(uint64_t byteOffset, void* buf, size_t n);
+	// True if [off, off+len) lies within the image (no overflow, within size).
+	bool offsetInRange(uint64_t off, uint64_t len) const;
+	// Byte offset of fragment `frag` (fragment number * fsize), overflow-checked.
+	bool fragByteOffset(uint64_t frag, uint64_t* out) const;
 
 	bool ParseSuperblock(std::string* err);
 	// Read an inode by number into buf (kInodeSize bytes). Returns false on error.
@@ -189,10 +194,39 @@ inline bool Reader::Open(const std::wstring& path, std::string* err)
 			*err = "cannot open image file (Win32 error " + std::to_string(GetLastError()) + ")";
 		return false;
 	}
+	// Record the actual file size so every computed offset can be bounds-checked.
+	LARGE_INTEGER sz{};
+	if (::GetFileSizeEx(m_file, &sz))
+	{
+		if (sz.QuadPart <= 0)
+		{
+			if (err) *err = "image file is empty";
+			Close();
+			return false;
+		}
+		m_imageSize = (uint64_t)sz.QuadPart;
+	}
 	if (!ParseSuperblock(err))
 	{
 		Close();
 		return false;
+	}
+	// Cross-check the declared filesystem size against the real file.
+	if (m_sb.size > 0)
+	{
+		if (m_sb.fsize == 0 || m_sb.size > UINT64_MAX / m_sb.fsize)
+		{
+			if (err) *err = "UFS2 filesystem size overflows";
+			Close();
+			return false;
+		}
+		uint64_t declaredBytes = m_sb.size * m_sb.fsize;
+		if (m_imageSize > 0 && declaredBytes > m_imageSize)
+		{
+			if (err) *err = "UFS2 superblock declares more data than the file contains";
+			Close();
+			return false;
+		}
 	}
 	m_open = true;
 	return true;
@@ -254,17 +288,94 @@ inline bool Reader::ParseSuperblock(std::string* err)
 		if (err) *err = "invalid cylinder-group geometry";
 		return false;
 	}
+	if (m_sb.iblkno >= m_sb.fpg)
+	{
+		if (err) *err = "inode-block offset outside the cylinder group";
+		return false;
+	}
+	if (m_sb.nindir == 0 || m_sb.nindir > m_sb.bsize / 8)
+	{
+		if (err) *err = "invalid indirect-block pointer count";
+		return false;
+	}
+	if (m_sb.inopb == 0 || m_sb.inopb > m_sb.bsize / kInodeSize)
+	{
+		if (err) *err = "invalid inodes-per-block count";
+		return false;
+	}
+	if (m_sb.ncg == 0)
+	{
+		if (err) *err = "invalid cylinder-group count";
+		return false;
+	}
+	// Geometry must not overflow 64-bit arithmetic: the last CG's inode table
+	// and the fragment count * fsize must both be addressable.
+	uint64_t lastCgStart = (uint64_t)(m_sb.ncg - 1) * m_sb.fpg;
+	if (lastCgStart + m_sb.fpg > UINT64_MAX / m_sb.fsize)
+	{
+		if (err) *err = "UFS2 geometry overflows 64-bit arithmetic";
+		return false;
+	}
+	if (m_sb.size > 0 && m_sb.size > UINT64_MAX / m_sb.fsize)
+	{
+		if (err) *err = "UFS2 filesystem size overflows";
+		return false;
+	}
 	return true;
+}
+
+inline bool Reader::offsetInRange(uint64_t off, uint64_t len) const
+{
+	if (m_imageSize == 0)
+		return true; // size unknown (GetFileSizeEx failed): skip the check
+	if (off > m_imageSize || len > m_imageSize - off)
+		return false;
+	return true;
+}
+
+inline bool Reader::fragByteOffset(uint64_t frag, uint64_t* out) const
+{
+	if (m_sb.fsize == 0 || frag > UINT64_MAX / m_sb.fsize)
+		return false;
+	*out = frag * m_sb.fsize;
+	return offsetInRange(*out, m_sb.bsize);
 }
 
 inline bool Reader::ReadInode(uint32_t ino, uint8_t* buf, std::string* err)
 {
+	if (m_sb.ipg == 0 || m_sb.fsize == 0)
+	{
+		if (err) *err = "invalid UFS2 geometry";
+		return false;
+	}
 	// Inode number -> cylinder group + index.
 	uint64_t cg = ino / m_sb.ipg;
 	uint64_t idx = ino % m_sb.ipg;
 	// Inode table start of CG (fragments -> bytes): cg * fpg * fsize + iblkno * fsize.
-	uint64_t tableStart = cg * m_sb.fpg * (uint64_t)m_sb.fsize + (uint64_t)m_sb.iblkno * m_sb.fsize;
+	// All arithmetic is checked against 64-bit overflow.
+	if (cg > UINT64_MAX / m_sb.fpg)
+	{
+		if (err) *err = "inode number out of range";
+		return false;
+	}
+	uint64_t cgFrags = cg * m_sb.fpg;
+	if (cgFrags > UINT64_MAX / m_sb.fsize)
+	{
+		if (err) *err = "inode table offset overflows";
+		return false;
+	}
+	uint64_t tableStart = cgFrags * m_sb.fsize + (uint64_t)m_sb.iblkno * m_sb.fsize;
 	uint64_t inoOff = tableStart + idx * kInodeSize;
+	if (inoOff < tableStart)
+	{
+		if (err) *err = "inode offset overflows";
+		return false;
+	}
+	if (!offsetInRange(inoOff, kInodeSize))
+	{
+		if (err) *err = "inode " + std::to_string(ino) + " lies beyond the end of the image";
+		return false;
+	}
 	if (!ReadAt(inoOff, buf, kInodeSize))
 	{
 		if (err) *err = "cannot read inode " + std::to_string(ino);
@@ -276,23 +387,41 @@ inline bool Reader::ReadInode(uint32_t ino, uint8_t* buf, std::string* err)
 inline bool Reader::ResolveBlock(const uint8_t* inodeBuf, uint64_t L, uint64_t* fragOut, std::string* err)
 {
 	uint32_t P = m_sb.nindir; // pointers per indirect block
+	// Read one indirect-level block at fragment `frag`, bounds-checked, into `buf`.
+	auto readIndirect = [&](uint64_t frag, std::vector<uint8_t>& buf, const char* what) -> bool
+	{
+		uint64_t byteOff = 0;
+		if (!fragByteOffset(frag, &byteOff))
+		{
+			if (err) *err = std::string(what) + " block offset out of range";
+			return false;
+		}
+		buf.assign(m_sb.bsize, 0);
+		if (!ReadAt(byteOff, buf.data(), buf.size()))
+		{
+			if (err) *err = std::string("cannot read ") + what;
+			return false;
+		}
+		return true;
+	};
 	if (L < kNDirect)
 	{
 		*fragOut = rd_u64(inodeBuf + 0x70 + L * 8);
 		return true;
 	}
 	L -= kNDirect;
+	// ParseSuperblock bounds nindir to <= bsize/8 (<= 8192), so P, P*P and P*P*P
+	// all fit in uint64_t without overflow and the level checks below are safe.
+	// A logical block past the whole triple-indirect span falls through to the
+	// final out-of-range check at the end of this function.
 	// Single indirect.
 	if (L < P)
 	{
 		uint64_t indFrag = rd_u64(inodeBuf + 0xD0);
 		if (indFrag == 0) { *fragOut = 0; return true; } // hole
-		std::vector<uint8_t> block(m_sb.bsize);
-		if (!ReadAt(indFrag * (uint64_t)m_sb.fsize, block.data(), block.size()))
-		{
-			if (err) *err = "cannot read single-indirect block";
+		std::vector<uint8_t> block;
+		if (!readIndirect(indFrag, block, "single-indirect"))
 			return false;
-		}
 		*fragOut = rd_u64(block.data() + L * 8);
 		return true;
 	}
@@ -302,21 +431,15 @@ inline bool Reader::ResolveBlock(const uint8_t* inodeBuf, uint64_t L, uint64_t* 
 	{
 		uint64_t dFrag = rd_u64(inodeBuf + 0xD8);
 		if (dFrag == 0) { *fragOut = 0; return true; }
-		std::vector<uint8_t> block(m_sb.bsize);
-		if (!ReadAt(dFrag * (uint64_t)m_sb.fsize, block.data(), block.size()))
-		{
-			if (err) *err = "cannot read double-indirect block";
+		std::vector<uint8_t> block;
+		if (!readIndirect(dFrag, block, "double-indirect"))
 			return false;
-		}
 		uint64_t singleIdx = L / P;
 		uint64_t singleFrag = rd_u64(block.data() + singleIdx * 8);
 		if (singleFrag == 0) { *fragOut = 0; return true; }
-		std::vector<uint8_t> sblock(m_sb.bsize);
-		if (!ReadAt(singleFrag * (uint64_t)m_sb.fsize, sblock.data(), sblock.size()))
-		{
-			if (err) *err = "cannot read single-indirect (double) block";
+		std::vector<uint8_t> sblock;
+		if (!readIndirect(singleFrag, sblock, "single-indirect (double)"))
 			return false;
-		}
 		*fragOut = rd_u64(sblock.data() + (L % P) * 8);
 		return true;
 	}
@@ -326,30 +449,21 @@ inline bool Reader::ResolveBlock(const uint8_t* inodeBuf, uint64_t L, uint64_t* 
 	{
 		uint64_t tFrag = rd_u64(inodeBuf + 0xE0);
 		if (tFrag == 0) { *fragOut = 0; return true; }
-		std::vector<uint8_t> block(m_sb.bsize);
-		if (!ReadAt(tFrag * (uint64_t)m_sb.fsize, block.data(), block.size()))
-		{
-			if (err) *err = "cannot read triple-indirect block";
+		std::vector<uint8_t> block;
+		if (!readIndirect(tFrag, block, "triple-indirect"))
 			return false;
-		}
 		uint64_t doubleIdx = L / ((uint64_t)P * P);
 		uint64_t doubleFrag = rd_u64(block.data() + doubleIdx * 8);
 		if (doubleFrag == 0) { *fragOut = 0; return true; }
-		std::vector<uint8_t> dblock(m_sb.bsize);
-		if (!ReadAt(doubleFrag * (uint64_t)m_sb.fsize, dblock.data(), dblock.size()))
-		{
-			if (err) *err = "cannot read double-indirect (triple) block";
+		std::vector<uint8_t> dblock;
+		if (!readIndirect(doubleFrag, dblock, "double-indirect (triple)"))
 			return false;
-		}
 		uint64_t singleIdx = (L / P) % P;
 		uint64_t singleFrag = rd_u64(dblock.data() + singleIdx * 8);
 		if (singleFrag == 0) { *fragOut = 0; return true; }
-		std::vector<uint8_t> sblock(m_sb.bsize);
-		if (!ReadAt(singleFrag * (uint64_t)m_sb.fsize, sblock.data(), sblock.size()))
-		{
-			if (err) *err = "cannot read single-indirect (triple) block";
+		std::vector<uint8_t> sblock;
+		if (!readIndirect(singleFrag, sblock, "single-indirect (triple)"))
 			return false;
-		}
 		*fragOut = rd_u64(sblock.data() + (L % P) * 8);
 		return true;
 	}
@@ -368,7 +482,18 @@ inline bool Reader::ReadInodeBlock(const uint8_t* inodeBuf, uint64_t L, uint8_t*
 		memset(buf, 0, m_sb.bsize);
 		return true;
 	}
-	return ReadAt(frag * (uint64_t)m_sb.fsize, buf, m_sb.bsize);
+	uint64_t byteOff = 0;
+	if (!fragByteOffset(frag, &byteOff))
+	{
+		if (err) *err = "block fragment offset out of range";
+		return false;
+	}
+	if (!ReadAt(byteOff, buf, m_sb.bsize))
+	{
+		if (err) *err = "cannot read inode block";
+		return false;
+	}
+	return true;
 }
 
 inline bool Reader::ReadFileData(const uint8_t* inodeBuf, uint64_t fileSize, uint64_t offset,
@@ -380,9 +505,11 @@ inline bool Reader::ReadFileData(const uint8_t* inodeBuf, uint64_t fileSize, uin
 	std::vector<uint8_t> block(m_sb.bsize);
 	while (left > 0)
 	{
-		if (cur >= fileSize)
+		// Check against EOF without overflowing cur (which advances by chunk).
+		uint64_t pos = cur;
+		if (pos < cur || pos >= fileSize)
 		{
-			// Reading at/past EOF: zero-fill.
+			// Reading at/past EOF (or the position itself overflowed): zero-fill.
 			memset(p, 0, left);
 			return true;
 		}
@@ -391,15 +518,23 @@ inline bool Reader::ReadFileData(const uint8_t* inodeBuf, uint64_t fileSize, uin
 		if (!ReadInodeBlock(inodeBuf, L, block.data(), err))
 			return false;
 		uint64_t chunk = m_sb.bsize - within;
-		// Truncate the final block to the file size.
-		uint64_t fileEnd = fileSize;
-		if (within + chunk > fileEnd)
-			chunk = fileEnd - within;
+		// Truncate the final block to the file size (cur < fileSize is guaranteed
+		// by the EOF check above, so within < bsize and the subtraction is safe).
+		// fileSize - cur cannot exceed UINT64_MAX/bsize because ResolveBlock's
+		// span check bounded L, so no overflow is possible here.
+		if (chunk > fileSize - cur)
+			chunk = fileSize - cur;
 		if (chunk > left) chunk = left;
 		memcpy(p, block.data() + within, (size_t)chunk);
 		p += chunk;
 		left -= chunk;
 		cur += chunk;
+		if (chunk == 0)
+		{
+			// No progress possible (degenerate geometry): stop rather than spin.
+			memset(p, 0, left);
+			return true;
+		}
 	}
 	return true;
 }
@@ -416,11 +551,27 @@ inline bool Reader::ListDirectoryInode(uint32_t ino, std::vector<DirectoryEntry>
 		return false;
 	}
 	uint64_t fileSize = rd_u64(inodeBuf.data() + 0x10);
+	// A directory cannot hold more entries than its size / minimum reclen (8).
+	if (fileSize > UINT64_MAX / 8)
+	{
+		if (err) *err = "directory size overflows";
+		return false;
+	}
+	uint64_t maxEntries = fileSize / 8;
 	// Walk the directory's data blocks, parsing struct direct records.
 	uint64_t off = 0;
 	std::vector<uint8_t> block(m_sb.bsize);
+	// Iteration cap: the number of data blocks a directory can span is bounded
+	// by its size; cap generously but terminate on corrupt di_size.
+	uint64_t blockCap = fileSize / m_sb.bsize + 2;
+	uint64_t blockIter = 0;
 	while (off < fileSize)
 	{
+		if (blockIter++ >= blockCap)
+		{
+			if (err) *err = "directory block walk exceeded its size (corrupt di_size)";
+			return false;
+		}
 		uint64_t L = off / m_sb.bsize;
 		if (!ReadInodeBlock(inodeBuf.data(), L, block.data(), err))
 			return false;
@@ -435,8 +586,19 @@ inline bool Reader::ListDirectoryInode(uint32_t ino, std::vector<DirectoryEntry>
 			uint8_t d_namlen = block.data()[within + pos + 7];
 			if (d_reclen == 0)
 				break; // malformed; stop
+			// A record must fit in the remaining block space and advance the
+			// walk; a name longer than its record is corrupt.
+			if ((uint64_t)d_reclen > avail - pos)
+				break;
+			if ((uint64_t)d_namlen + 8 > (uint64_t)d_reclen)
+				break;
 			if (d_ino != 0 && d_namlen > 0)
 			{
+				if (out.size() >= maxEntries)
+				{
+					if (err) *err = "directory entry count exceeds its size";
+					return false;
+				}
 				std::string name(reinterpret_cast<const char*>(block.data() + within + pos + 8), d_namlen);
 				if (name != "." && name != "..")
 				{

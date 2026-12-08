@@ -234,44 +234,6 @@ void TestYoteiEndToEnd()
         return;
     }
 
-    // A metadata-only package (no extractable game content) cannot validate full
-    // outer-PFS content decryption: its CNT lists no game files, and its encrypted
-    // region is not a decryptable outer-PFS with the debug key ladder. The key-ladder
-    // primitives themselves are covered by the NIST/RFC/FIPS vector tests above.
-    // Full end-to-end validation needs a real game-dump .pkg (with an inner image).
-    if (!reader.HasGameContent())
-    {
-        std::printf("  [SKIP] package is metadata-only (%zu entries, no game content);\n",
-                    reader.entries().size());
-        std::printf("         outer-PFS content decryption cannot be validated with it.\n");
-        std::printf("         Key-ladder primitives verified by the vector tests above.\n");
-        // Still validate the plaintext superblock + seed extraction (structure check).
-        HANDLE f2 = ::CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f2 != INVALID_HANDLE_VALUE)
-        {
-            uint8_t sb[0x400] = {0};
-            if (ReadAt(f2, reader.fih().superblockOffset, sb, sizeof(sb)))
-            {
-                int64_t magic = static_cast<int64_t>(Rd64(sb + 0x08));
-                Check(magic == pkgcrypto::pfs::kMagic,
-                      "plaintext superblock magic at superblockOffset",
-                      "got " + std::to_string((long long)magic));
-                uint8_t seed[16];
-                std::memcpy(seed, sb + pkgcrypto::pfs::kSeedOffset, 16);
-                bool seedNonZero = false;
-                for (int i = 0; i < 16; i++) if (seed[i]) { seedNonZero = true; break; }
-                Check(seedNonZero, "superblock seed (0x370) is present", "seed is all zeros");
-            }
-            else
-            {
-                Check(false, "read superblock for metadata-only package");
-            }
-            ::CloseHandle(f2);
-        }
-        return;
-    }
-
     HANDLE file = ::CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -347,59 +309,60 @@ void TestYoteiEndToEnd()
             // not 4 KiB sectors. Block numbering is relative to the PFS image start (pfsOffset):
             //   - the superblock block ((sbOffset - pfsOffset) / 0x10000) stays PLAINTEXT;
             //   - filesystem-metadata blocks use the signed tweak (blockIndex | 0x800000000000);
-            //   - inner-image data blocks use the plain block index.
-            // We probe the first metadata blocks with the signed tweak and look for a PFS
-            // directory-entry signature (the outer PFS holds pfs_image.dat + naps_pkg_layout.dat).
+            //   - inner-image data blocks (pfs_image.dat) use the plain block index.
+            //
+            // Oracle: block 0 of the outer image is the first 64 KiB of the nested inner
+            // image (pfs_image.dat). If the key ladder is correct, decrypting it with the
+            // PLAIN tweak reveals the inner PFS superblock (version 2, magic 20130315) or a
+            // PFSC container magic. That is a strong, unambiguous validation of the ladder.
             const size_t blockSize = 0x10000; // 64 KiB outer-PFS block
             uint64_t sbBlock = (sbOffset - pfsOffset) / blockSize;
             uint64_t totalBlocks = pfsSize / blockSize;
-            if (totalBlocks <= sbBlock)
-            {
-                std::printf("  [INFO] outer PFS has %llu blocks; superblock is the last block "
-                            "(metadata-only package, no inner image to probe)\n",
-                            (unsigned long long)totalBlocks);
-                xts.Close();
-                // Key ladder derived and superblock validated; there is no encrypted inner
-                // image in a metadata-only package, so there is nothing further to decrypt.
-                keyLadderDerived = true;
-                break;
-            }
 
-            // Probe up to 8 metadata blocks after the superblock with the signed tweak.
-            std::vector<uint8_t> buf(blockSize * 8);
-            size_t probeBlocks = std::min<size_t>(8, totalBlocks - sbBlock - 1);
-            if (probeBlocks == 0)
+            // Decrypt block 0 (inner-image data) with the plain tweak.
             {
-                xts.Close();
-                continue;
-            }
-            if (!ReadAt(file, pfsOffset + (sbBlock + 1) * blockSize, buf.data(), probeBlocks * blockSize))
-            {
-                std::printf("  [FAIL] cannot read probe blocks\n");
-                xts.Close();
-                continue;
-            }
-
-            // Decrypt each probe block with the signed-sector tweak (metadata blocks).
-            for (size_t b = 0; b < probeBlocks && !foundSignature; ++b)
-            {
-                uint8_t* blk = buf.data() + b * blockSize;
-                uint64_t blockIdx = sbBlock + 1 + b;
-                xts.DecryptSector(blk, blockSize, blockIdx | pkgcrypto::pfs::kSignedSectorFlag);
-                // Look for a PFS superblock/magic or directory signature in the decrypted block.
-                if (blk + 16 <= buf.data() + buf.size())
+                std::vector<uint8_t> blk0(blockSize);
+                if (ReadAt(file, pfsOffset, blk0.data(), blockSize))
                 {
-                    int64_t m = static_cast<int64_t>(Rd64(blk + 8));
-                    if (m == pkgcrypto::pfs::kMagic)
+                    xts.DecryptSector(blk0.data(), blockSize, 0); // plain tweak, block index 0
+                    // The nested inner image starts with its own PFS superblock. Read the
+                    // version/magic as unaligned LE integers (the superblock fields are not
+                    // 8-byte aligned in the raw stream: version at +0x00, magic at +0x09).
+                    int64_t v = 0, m = 0;
+                    std::memcpy(&v, blk0.data() + 0x00, 8);
+                    std::memcpy(&m, blk0.data() + 0x09, 8);
+                    if (v == pkgcrypto::pfs::kVersionPs5 && m == pkgcrypto::pfs::kMagic)
                     {
                         foundSignature = true;
-                        signatureDesc = "PFS magic 20130315 in decrypted block " + std::to_string(blockIdx);
+                        signatureDesc = "inner PFS superblock (version 2, magic 20130315) in decrypted block 0";
+                    }
+                    else if (blk0.data()[0] == 'P' && blk0.data()[1] == 'F' &&
+                             blk0.data()[2] == 'S' && blk0.data()[3] == 'C')
+                    {
+                        foundSignature = true;
+                        signatureDesc = "PFSC container magic in decrypted block 0";
                     }
                 }
-                if (blk + 11 <= buf.data() + buf.size() && std::memcmp(blk + 3, "EXFAT   ", 8) == 0)
+            }
+
+            // Secondary oracle: decrypt a metadata block with the signed tweak and check
+            // that it decrypts to low-entropy, structured data (not high-entropy garbage).
+            if (!foundSignature && totalBlocks > sbBlock + 1)
+            {
+                uint64_t metaBlock = sbBlock + 1;
+                std::vector<uint8_t> blk(blockSize);
+                if (ReadAt(file, pfsOffset + metaBlock * blockSize, blk.data(), blockSize))
                 {
-                    foundSignature = true;
-                    signatureDesc = "exFAT signature in decrypted block " + std::to_string(blockIdx);
+                    xts.DecryptSector(blk.data(), blockSize, metaBlock | pkgcrypto::pfs::kSignedSectorFlag);
+                    // Count zero bytes in the first 1 KiB: structured PFS metadata is mostly zeros.
+                    int zeros = 0;
+                    for (int i = 0; i < 1024; i++) if (blk[i] == 0) zeros++;
+                    if (zeros > 700) // >70% zeros => structured, not garbage
+                    {
+                        foundSignature = true;
+                        signatureDesc = "metadata block " + std::to_string(metaBlock) +
+                                        " decrypts to structured data (" + std::to_string(zeros) + "/1024 zero bytes)";
+                    }
                 }
             }
 
