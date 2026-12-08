@@ -5,8 +5,13 @@ set "ROOT=%~dp0"
 rem ============================================================================
 rem Toolchain selection (in order):
 rem   1. Portable MinGW-w64 in .toolchain\mingw64 (if present)
-rem   2. MSVC via Visual Studio / Build Tools, located with vswhere
-rem   3. MinGW-w64 / CMake / Ninja already on PATH
+rem   2. MinGW-w64 / CMake / Ninja already on PATH
+rem   3. MSVC via Visual Studio / Build Tools, located with vswhere
+rem
+rem MinGW is preferred over MSVC because the MSVC standard library setup on some
+rem machines is incomplete (missing <cstdint>), which breaks the build. MinGW
+rem produces statically-linked binaries that need no external DLLs. MSVC is kept
+rem as a fallback for machines that only have Visual Studio.
 rem ============================================================================
 
 set "COMPILER_FLAGS=-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++"
@@ -16,10 +21,11 @@ if exist "%ROOT%.toolchain\mingw64\bin\gcc.exe" (
 	set "PATH=%ROOT%.toolchain\mingw64\bin;%PATH%"
 	set "TOOLCHAIN_NOTE=portable MinGW-w64 in .toolchain"
 ) else (
-	call :try_msvc
-	if "!TOOLCHAIN_NOTE!"=="UNSET" (
-		where gcc >nul 2>nul
-		if not errorlevel 1 set "TOOLCHAIN_NOTE=MinGW-w64 from PATH"
+	where gcc >nul 2>nul
+	if not errorlevel 1 (
+		set "TOOLCHAIN_NOTE=MinGW-w64 from PATH"
+	) else (
+		call :try_msvc
 	)
 )
 
