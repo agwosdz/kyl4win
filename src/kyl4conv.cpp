@@ -43,6 +43,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -132,14 +133,35 @@ static bool pread_all(HANDLE h, void* b, size_t n, uint64_t off)
 	return true;
 }
 
+// Output writer with a dedicated writer thread.
+//
+// The producer (compression loop) calls write_hashed/write_raw, which update the running
+// SHA-256 and the logical position (opos) synchronously — both are order-dependent and cheap —
+// then hand the bytes to a bounded queue. A single writer thread drains the queue and issues the
+// WriteFile calls, so disk I/O overlaps with compression instead of stalling it. The queue is
+// bounded (kQueueCap bytes): when it fills, the producer blocks until the writer catches up, which
+// keeps memory in check and provides backpressure. finish() drains the queue, then flushes and
+// closes. This turns a synchronous write path (~330 MB/s, I/O-stalled) into a pipelined one that
+// can approach the drive's sequential ceiling.
 struct WinOutWriter
 {
 	HANDLE h = INVALID_HANDLE_VALUE;
 	std::wstring path;
 	Sha_256 sha{};
 	uint8_t shaHash[SIZE_OF_SHA_256_HASH]{};
-	std::vector<uint8_t> buf;
 	uint64_t opos = 0;
+
+	// Writer-thread state.
+	static constexpr size_t kQueueCap = 64u * 1024u * 1024u;  // 64 MiB of pending writes
+	static constexpr size_t kWriteChunk = 16u * 1024u * 1024u; // flush granularity to the device
+	std::deque<std::vector<uint8_t>> m_queue;   // pending write chunks, in order
+	size_t m_queued = 0;                         // total bytes pending
+	std::thread m_writer;
+	std::mutex m_mutex;
+	std::condition_variable m_cvWork;            // signaled when work arrives / stop set
+	std::condition_variable m_cvSpace;           // signaled when queue drains below cap
+	bool m_stop = false;
+	bool m_writeFailed = false;
 
 	bool open(const std::wstring& outPath)
 	{
@@ -151,49 +173,85 @@ struct WinOutWriter
 			print_win_err("cannot open output", path, GetLastError());
 			return false;
 		}
-		buf.reserve(4u * 1024u * 1024u);
 		sha_256_init(&sha, shaHash);
+		m_writer = std::thread([this] { writerLoop(); });
 		return true;
 	}
 
-	bool flush_buf()
+	// Writer thread: pop chunks from the queue and WriteFile them in large aligned chunks.
+	void writerLoop()
 	{
-		size_t off = 0;
-		while (off < buf.size())
+		std::vector<uint8_t> staging;
+		staging.reserve(kWriteChunk);
+		for (;;)
 		{
-			DWORD chunk = static_cast<DWORD>(std::min<size_t>(buf.size() - off, 16u * 1024u * 1024u));
-			DWORD written = 0;
-			if (!WriteFile(h, buf.data() + off, chunk, &written, nullptr) || written == 0)
+			std::vector<uint8_t> chunk;
 			{
-				print_win_err("write failed", path, GetLastError());
-				return false;
+				std::unique_lock<std::mutex> lk(m_mutex);
+				m_cvWork.wait(lk, [&] { return m_stop || !m_queue.empty(); });
+				if (m_queue.empty())
+				{
+					if (m_stop)
+						break;
+					continue;
+				}
+				chunk = std::move(m_queue.front());
+				m_queue.pop_front();
+				m_queued -= chunk.size();
 			}
-			off += written;
+			m_cvSpace.notify_all();
+
+			// Append to the staging buffer and flush in kWriteChunk-sized pieces.
+			staging.insert(staging.end(), chunk.begin(), chunk.end());
+			size_t off = 0;
+			while (off < staging.size())
+			{
+				DWORD want = static_cast<DWORD>(std::min<size_t>(staging.size() - off, kWriteChunk));
+				DWORD written = 0;
+				if (!WriteFile(h, staging.data() + off, want, &written, nullptr) || written == 0)
+				{
+					print_win_err("write failed", path, GetLastError());
+					{
+						std::lock_guard<std::mutex> lk(m_mutex);
+						m_writeFailed = true;
+					}
+					m_cvWork.notify_all();
+					return;
+				}
+				off += written;
+			}
+			staging.clear();
 		}
-		buf.clear();
+		// Drain anything left (should be empty once m_stop is set after a finish()).
+	}
+
+	// Enqueue `n` bytes for the writer thread, blocking while the queue is at capacity.
+	bool enqueue(const uint8_t* p, size_t n)
+	{
+		const size_t piece = 4u * 1024u * 1024u; // 4 MiB granularity keeps the queue coarse
+		size_t off = 0;
+		while (off < n)
+		{
+			{
+				std::unique_lock<std::mutex> lk(m_mutex);
+				m_cvSpace.wait(lk, [&] { return m_writeFailed || m_queued + piece <= kQueueCap; });
+				if (m_writeFailed)
+					return false;
+				size_t take = std::min(n - off, piece);
+				m_queue.emplace_back(p + off, p + off + take);
+				m_queued += take;
+				off += take;
+			}
+			m_cvWork.notify_one();
+		}
 		return true;
 	}
 
 	bool write_raw(const void* data, size_t n)
 	{
 		const uint8_t* p = static_cast<const uint8_t*>(data);
-		const size_t cap = 4u * 1024u * 1024u;
-		while (n > 0)
-		{
-			size_t space = cap - buf.size();
-			if (space == 0)
-			{
-				if (!flush_buf())
-					return false;
-				space = cap;
-			}
-			size_t take = std::min(n, space);
-			buf.insert(buf.end(), p, p + take);
-			p += take;
-			n -= take;
-			opos += take;
-		}
-		return true;
+		opos += n; // logical position advances synchronously
+		return enqueue(p, n);
 	}
 
 	bool write_hashed(const void* data, size_t n)
@@ -202,9 +260,25 @@ struct WinOutWriter
 		return write_raw(data, n);
 	}
 
+	// Stop the writer thread and wait for it to drain. Returns false if a write failed.
+	bool drain()
+	{
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			m_stop = true;
+		}
+		m_cvWork.notify_all();
+		if (m_writer.joinable())
+			m_writer.join();
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			return !m_writeFailed;
+		}
+	}
+
 	bool finish()
 	{
-		if (!flush_buf())
+		if (!drain())
 			return false;
 		if (!FlushFileBuffers(h))
 		{
@@ -223,6 +297,15 @@ struct WinOutWriter
 
 	void abort_and_delete()
 	{
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			m_stop = true;
+			m_queue.clear();
+			m_queued = 0;
+		}
+		m_cvWork.notify_all();
+		if (m_writer.joinable())
+			m_writer.join();
 		if (h != INVALID_HANDLE_VALUE)
 		{
 			CloseHandle(h);
@@ -237,6 +320,13 @@ struct WinOutWriter
 
 	~WinOutWriter()
 	{
+		{
+			std::lock_guard<std::mutex> lk(m_mutex);
+			m_stop = true;
+		}
+		m_cvWork.notify_all();
+		if (m_writer.joinable())
+			m_writer.join();
 		if (h != INVALID_HANDLE_VALUE)
 			CloseHandle(h);
 	}
