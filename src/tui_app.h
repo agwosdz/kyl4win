@@ -303,11 +303,68 @@ public:
 		for (int i = 0; i < used; ++i)
 			frame += (i + 1 < used) ? "\r\n" : "\r";
 
+		log_console_state("draw");
 		fwrite(frame.data(), 1, frame.size(), stdout);
 		fflush(stdout);
+		// Force the terminal window to repaint from the (now-correct) screen
+		// buffer. conhost/Windows Terminal do not always repaint after a VT write:
+		// the buffer is updated but the WINDOW keeps showing stale/blank content
+		// until some event (a keypress) triggers a redraw — the "frame appears then
+		// disappears / only redraws on change" symptom. Toggling the window
+		// rectangle by one column forces a full repaint without changing content.
+		force_repaint();
 	}
 
 private:
+	// Force a full window repaint by nudging the console window rectangle. This is
+	// the reliable Windows mechanism for "buffer is correct but window shows blank".
+	void force_repaint()
+	{
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (!GetConsoleScreenBufferInfo(h, &info))
+			return;
+		// Shrink the window by one column then restore it: forces a repaint.
+		SMALL_RECT rect = info.srWindow;
+		if (rect.Right > rect.Left)
+		{
+			SMALL_RECT shrunk = rect;
+			shrunk.Right -= 1;
+			if (SetConsoleWindowInfo(h, TRUE, &shrunk))
+			{
+				SMALL_RECT restored = rect;
+				SetConsoleWindowInfo(h, TRUE, &restored);
+			}
+		}
+	}
+
+	// Log the live console geometry/mode at draw time (diagnostic for the
+	// "appears then disappears" rendering bug).
+	void log_console_state(const char* where)
+	{
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		DWORD mode = 0;
+		GetConsoleMode(h, &mode);
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (GetConsoleScreenBufferInfo(h, &info))
+		{
+			tui_log(std::string(where) + ": buffer=" + std::to_string(info.dwSize.X) + "x" +
+			        std::to_string(info.dwSize.Y) + " window=" +
+			        std::to_string(info.srWindow.Right - info.srWindow.Left + 1) + "x" +
+			        std::to_string(info.srWindow.Bottom - info.srWindow.Top + 1) +
+			        " top=(" + std::to_string(info.srWindow.Left) + "," + std::to_string(info.srWindow.Top) + ")" +
+			        " cursor=(" + std::to_string(info.dwCursorPosition.X) + "," + std::to_string(info.dwCursorPosition.Y) + ")" +
+			        " mode=0x" + std::to_string(mode));
+		}
+		else
+		{
+			tui_log(std::string(where) + ": GetConsoleScreenBufferInfo FAILED err=" + std::to_string(GetLastError()));
+		}
+	}
+
+	// Number of printable columns in `s`, ignoring ANSI escape sequences
 	// Number of printable columns in `s`, ignoring ANSI escape sequences
 	// (ESC [ ... final-byte) and counting each UTF-8 codepoint as one column.
 	static size_t visible_width(const std::string& s)
