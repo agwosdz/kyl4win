@@ -31,8 +31,18 @@ kyl4conv.exe <in.zar | in.exfat | in.ffpfsc | in.ffpkg | .pkg | cartella> [out.l
 | `hc_level=N` | Livello compressione LZ4-HC (`2..12`, default `6`; più alto = rapporto migliore, più lento). Fuori range = errore. |
 | `threads=N\|auto` | Thread di compressione (default: tutti i thread hardware della CPU; `auto`/`default` equivale al default). |
 | `--no-verify` | Salta la verifica di integrità SHA-256 dell'input e i round-trip di verifica per blocco (più veloce, meno sicuro). |
+| `--no-space-check` | Salta il controllo pre-conversione dello spazio libero (vedi sotto). |
 | `--tui` | Due modalità: **senza argomenti** avvia l'applicazione TUI interattiva (browser file → opzioni → conversione → risultati); **con un input** mostra la dashboard di avanzamento a schermo intero invece della barra a riga singola. In entrambi i casi è inattiva se l'output non è una console (piping/redirect invariati). |
 | `--help`, `-h`, `/?` | Mostra l'uso. |
+
+### Controlli pre-conversione (spazio e dimensione)
+
+Prima di ogni conversione il tool misura la dimensione raw dell'input (scan ricorsivo per le cartelle, O(1) per i file), stima la dimensione dell'archivio compresso e la confronta con lo spazio libero sul volume di output:
+
+- **Stima realistica**: i dati di gioco tipicamente compressano a ~40-60% con LZ4-HC, ma i blocchi incomprimibili restano ~1:1. La stima usa un rapporto prudenziale di 0.75x più un overhead fisso per la struttura dell'archivio (offset records, name table, tree, footer).
+- **Abort se lo spazio è chiaramente insufficiente**: se la stima supera lo spazio libero, la conversione viene interrotta *prima* di iniziare (nessun lavoro di compressione, nessun file parziale).
+- **Avviso se lo spazio è stretto**: se lo spazio libero è entro il 10% dalla stima, viene emesso un avviso ma la conversione procede (la stima è conservativa).
+- **`--no-space-check`** disabilita interamente il controllo per chi prefersse gestire lo spazio a mano.
 
 ### Applicazione TUI interattiva
 

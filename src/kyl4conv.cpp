@@ -509,7 +509,8 @@ static bool write_offset_records_and_footer(WinOutWriter& out,
 
 struct ConvertOptions
 {
-	bool verify = true; // input integrity check + per-block round-trip verification
+	bool verify = true;        // input integrity check + per-block round-trip verification
+	bool skipSpaceCheck = false; // --no-space-check: skip the pre-flight free-space check
 };
 
 static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, int level, int nth,
@@ -2294,6 +2295,136 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 	return p + L".lz4.zar";
 }
 
+// ---- pre-flight size / free-space checks ---------------------------------------
+//
+// A conversion that runs out of disk halfway through wastes all the compression
+// time and leaves a partial archive. Before starting, we measure the raw input
+// size, estimate the compressed output, and compare it against the free space on
+// the output volume. The estimate is deliberately conservative: game data typically
+// compresses to 40-60% with LZ4-HC, but incompressible data stays ~1:1, so we plan
+// against a worst-case-ish ratio and only abort when free space is clearly
+// insufficient (with a --no-space-check escape hatch).
+
+// Conservative upper-bound estimate of the compressed output size, in bytes.
+// LZ4-HC on game data usually reaches ~0.4-0.6x, but incompressible blocks fall
+// back to raw + overhead. We use 0.75x as a realistic planning figure and add a
+// small fixed overhead for the archive structure (offset records, names, tree,
+// footer, SHA-256).
+static uint64_t estimate_output_bytes(uint64_t rawBytes)
+{
+	// Structure overhead is tiny relative to multi-GB payloads; a fixed 16 MiB
+	// covers offset records + name table + tree for very large archives.
+	constexpr uint64_t kStructureOverhead = 16ull << 20;
+	return (uint64_t)((double)rawBytes * 0.75) + kStructureOverhead;
+}
+
+// Sum the sizes of all regular files under `dir` (recursive, skipping symlinks and
+// inaccessible entries). Returns false only if the root cannot be opened at all.
+static bool dir_total_bytes(const fs::path& dir, uint64_t& outBytes)
+{
+	outBytes = 0;
+	std::error_code ec;
+	if (!fs::is_directory(dir, ec))
+		return false;
+	for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+	     it != fs::recursive_directory_iterator(); it.increment(ec))
+	{
+		if (ec)
+			continue; // skip inaccessible entries
+		if (it->is_symlink())
+			continue;
+		if (it->is_regular_file())
+		{
+			uint64_t sz = (uint64_t)it->file_size(ec);
+			if (!ec)
+				outBytes += sz;
+		}
+	}
+	return true;
+}
+
+// Measure the raw input size for a pre-flight check. For a directory this is a
+// fast recursive scan (stat only, no tree building); for a file it is O(1).
+static bool measure_raw_bytes(const std::wstring& inPath, bool isDir, uint64_t& outBytes)
+{
+	if (isDir)
+		return dir_total_bytes(fs::path(inPath), outBytes);
+	std::error_code ec;
+	uintmax_t sz = fs::file_size(inPath, ec);
+	if (ec)
+		return false;
+	outBytes = (uint64_t)sz;
+	return true;
+}
+
+// Check that the output volume has enough free space for the estimated archive.
+// Returns true to proceed. Aborts (returns false) when free space is clearly
+// insufficient; only warns when it is merely tight. `skip` disables the check
+// entirely (--no-space-check).
+static bool check_space_for_output(const std::wstring& outPath, uint64_t rawBytes, bool skip)
+{
+	if (skip)
+		return true;
+	std::error_code ec;
+
+	// Resolve the directory that will hold the output. If the output's parent does
+	// not exist yet, walk up to the nearest existing ancestor.
+	fs::path outDir = fs::path(outPath).parent_path();
+	while (!outDir.empty() && !fs::exists(outDir, ec))
+		outDir = outDir.parent_path();
+	if (outDir.empty())
+		outDir = L".";
+
+	ULARGE_INTEGER freeBytes, totalBytes, freeUser;
+	std::wstring root = outDir.root_path().wstring();
+	if (!GetDiskFreeSpaceExW(root.c_str(), &freeUser, &totalBytes, &freeBytes))
+	{
+		// Non-fatal: we could not query the volume (network path, permissions).
+		status::warn("Could not query free space on " + wide_to_utf8(root) + "; skipping space check");
+		return true;
+	}
+
+	uint64_t est = estimate_output_bytes(rawBytes);
+	ULONGLONG freeNow = (ULONGLONG)freeBytes.QuadPart;
+
+	// Announce the estimate so the user knows what to expect.
+	{
+		char buf[192];
+		snprintf(buf, sizeof(buf), "Estimate: %s raw -> ~%s archive (LZ4-HC); %s free on output volume",
+		         status::fmt_gb((double)rawBytes).c_str(),
+		         status::fmt_gb((double)est).c_str(),
+		         status::fmt_gb((double)freeNow).c_str());
+		status::phase(buf);
+	}
+
+	if (est > freeNow)
+	{
+		char buf[192];
+		snprintf(buf, sizeof(buf),
+		         "Not enough free space: estimated ~%s archive but only %s free on %s. "
+		         "Free up space or use --no-space-check to proceed anyway.",
+		         status::fmt_gb((double)est).c_str(),
+		         status::fmt_gb((double)freeNow).c_str(),
+		         wide_to_utf8(root).c_str());
+		status::fail(buf);
+		return false;
+	}
+
+	// Tight margin: within 10% of the estimate. Warn but proceed — the estimate is
+	// conservative, so this usually means the archive will fit.
+	if ((double)(freeNow - est) < 0.10 * (double)est)
+	{
+		char buf[192];
+		snprintf(buf, sizeof(buf),
+		         "Free space (%s) is close to the estimated archive size (~%s); "
+		         "the conversion may fail if the data compresses poorly.",
+		         status::fmt_gb((double)freeNow).c_str(),
+		         status::fmt_gb((double)est).c_str());
+		status::warn(buf);
+	}
+	return true;
+}
+
 // Convert one input to a KYL4 .lz4.zar. Performs format detection, derives the
 // output path (or uses an explicit one), announces it, guards against overwriting
 // the input, and dispatches to the right pipeline. Returns the pipeline's exit
@@ -2369,6 +2500,22 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 		return 1;
 	}
 
+	// Pre-flight: measure the raw input and verify the output volume has room for
+	// a realistic estimate of the compressed archive. Aborts only when free space
+	// is clearly insufficient; warns when tight. --no-space-check skips this.
+	{
+		uint64_t rawBytes = 0;
+		if (measure_raw_bytes(inPath, isDir, rawBytes))
+		{
+			if (!check_space_for_output(outPath, rawBytes, opts.skipSpaceCheck))
+				return 1;
+		}
+		else
+		{
+			status::warn("Could not measure input size; skipping space check");
+		}
+	}
+
 	if (isDir)
 		return pack_dir(inPath, outPath, level, nth, opts);
 	if (isExfat)
@@ -2425,6 +2572,8 @@ int main()
 			showHelp = true;
 		else if (a == L"--no-verify")
 			opts.verify = false;
+		else if (a == L"--no-space-check")
+			opts.skipSpaceCheck = true;
 		else if (a == L"--tui")
 			g_tui = true;
 		else if (a == L"--tui-debug")
@@ -2509,6 +2658,7 @@ int main()
 		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
 		        "  threads=N|auto  worker threads for compression (default: all %d hardware threads)\n"
 		        "  --no-verify     skip input integrity verification and per-block round-trip checks\n"
+		        "  --no-space-check skip the pre-conversion free-space check (see below)\n"
 		        "  --batch         treat every positional argument as an input; each gets its own\n"
 		        "                  .lz4.zar; a failure on one does not stop the rest (summary at end)\n"
 		        "  --delete-source delete each source input after its conversion SUCCEEDS (asks for\n"
