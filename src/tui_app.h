@@ -106,6 +106,13 @@ public:
 	{
 		if (m_in)
 			return;
+		// Reset any inherited color/attribute state first (the "foreground and
+		// background left black" bug), then switch to the alternate screen buffer
+		// and hide the cursor. fflush after the initial sequences is essential:
+		// conhost/ConPTY may not render the alt-screen switch until the bytes are
+		// actually flushed AND an input event forces a redraw (the "black until
+		// keypress" symptom) — the first draw() + repaint() below forces that.
+		fputs("\x1b[0m", stdout);     // reset colors/attributes
 		fputs("\x1b[?1049h", stdout); // alt screen buffer
 		fputs("\x1b[?25l", stdout);   // hide cursor
 		m_in = true;
@@ -435,6 +442,18 @@ public:
 		m_screen.enter();
 		m_cwd = fs::current_path();
 		refresh();
+		// Synthetic startup redraw: draw the first frame and force a repaint BEFORE
+		// the input loop blocks on read_key(). conhost/ConPTY may not render the
+		// initial alternate-screen content until an input event triggers a redraw
+		// (the "black screen until keypress" symptom); drawing + repainting up front
+		// means the first screen is visible without any keypress.
+		{
+			std::vector<std::string> boot;
+			boot.push_back(std::string(status::c_bold()) + "kyl4conv" + status::c_reset());
+			boot.push_back(" Loading...");
+			m_screen.draw(boot);
+			m_screen.repaint();
+		}
 		while (!m_quit)
 		{
 			bool quit = false;
