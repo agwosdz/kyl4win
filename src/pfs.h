@@ -327,6 +327,11 @@ public:
 	int32_t urootIndex() const { return m_uroot; }
 	const std::vector<Node>& nodes() const { return m_nodes; }
 
+	// Diagnostic: access the parsed dinode table (for block-list debugging).
+	const std::vector<Inode>& dinodes() const { return m_dinodes; }
+	uint32_t dinodeSize() const { return m_dinodeSize; }
+	void setDebugRead(bool v) { m_debugRead = v; }
+
 private:
 	bool OpenSourceImpl(uint64_t baseOffset, uint64_t superblockByteOffset, bool skipDecryption, std::string* err);
 	bool LoadDinodeTable(std::string* err);
@@ -348,6 +353,7 @@ private:
 	uint64_t m_sbOffset = 0; // byte offset of the superblock within the source
 	uint64_t m_baseOffset = 0; // byte offset of the PFS image base within the source (pfsOffset)
 	bool m_open = false;
+	bool m_debugRead = false;  // diagnostic: log ExpandBlockList failures to stderr
 
 	bool ReadAt(uint64_t byteOffset, void* buf, size_t n);
 };
@@ -685,68 +691,137 @@ inline int32_t Reader::ResolvePath(const std::string& path) const
 
 inline bool Reader::ExpandBlockList(const Inode& ino, std::vector<int32_t>& blocks, std::string* err)
 {
-	// Port of ProsperoPfsReader.LoadFile block-list expansion:
-	//   12 direct blocks, then sigsPerBlock = blockSize/36 indirect entries, then double-indirect.
-	uint32_t remaining = ino.blocks;
+	// Block-list expansion: 12 direct blocks, then a tree of indirect levels. Each indirect block
+	// holds block-signature entries: a 32-byte signature followed by an int32 block number (stride
+	// 36, block number at +32), so a block holds
+	//     entriesPerBlock = blockSize / 36
+	// entries (for blockSize 0x10000: 65536/36 = 1820). Verified against GTA VI's pfs_image.dat:
+	// the single-indirect block (3362466) and the double-indirect pointer table (3362467) both hold
+	// exactly 1820 entries; entry 1820 onward is garbage.
+	//
+	// Tree shape (GTA VI's 3.3M-block pfs_image.dat): indirect[0] = single indirect (block numbers
+	// directly), indirect[1] = double indirect (pointer table -> blocks of block numbers), indirect[2]
+	// = triple indirect (pointer table -> double-indirect pointer tables). The reference
+	// ProsperoPfsReader.LoadFile only walks two levels, so large files fail there; this handles the
+	// full tree.
+	//
+	// Block numbers are PFS-relative: add the image base (m_baseOffset) to every read.
+	uint64_t remaining = ino.blocks;
 	blocks.clear();
-	blocks.resize(remaining);
-	for (uint32_t i = 0; i < 12 && i < remaining; i++)
+	blocks.resize((size_t)remaining);
+	uint64_t takeDirect = std::min<uint64_t>(remaining, 12);
+	for (uint64_t i = 0; i < takeDirect; i++)
 		blocks[i] = ino.direct[i];
-	uint32_t sigsPerBlock = m_hdr.blockSize / 36;
-	uint32_t blockIndexOffset = 12;
-	remaining -= std::min(remaining, 12u);
+	uint64_t blockIndexOffset = takeDirect;
+	remaining -= takeDirect;
 
-	// Single indirect: read block indices from indirect[0].
+	// Entries per indirect block.
+	uint64_t entriesPerBlock = m_hdr.blockSize / 36;
+
 	std::vector<uint8_t> sigBlock(m_hdr.blockSize);
-	for (uint32_t i = 0; i < remaining && i < sigsPerBlock; i++)
-	{
-		uint64_t pos = (uint64_t)ino.indirect[0] * m_hdr.blockSize + (uint64_t)i * 36 + 32;
-		if (!ReadAt(pos, sigBlock.data(), 4))
-		{
-			if (err) *err = "cannot read indirect block index";
-			return false;
-		}
-		blocks[blockIndexOffset + i] = rd_i32(sigBlock.data());
-	}
-	remaining = (remaining > sigsPerBlock) ? remaining - sigsPerBlock : 0;
-	blockIndexOffset += sigsPerBlock;
 
-	// Double indirect: indirect[1] holds pointers to indirect blocks.
-	for (uint32_t j = 0; (uint64_t)j * sigsPerBlock < remaining; j++)
-	{
-		uint64_t pos = (uint64_t)ino.indirect[1] * m_hdr.blockSize + (uint64_t)j * 36 + 32;
-		int32_t indirectBlockOffset = 0;
+	// Read one int32 entry (block number or pointer) from `tableBlock` at entry index `idx`.
+	auto readEntry = [&](int32_t tableBlock, uint64_t idx, int32_t* out) -> bool {
+		uint64_t pos = m_baseOffset + (uint64_t)tableBlock * m_hdr.blockSize + idx * 36 + 32;
 		if (!ReadAt(pos, sigBlock.data(), 4))
-		{
-			if (err) *err = "cannot read double-indirect block index";
 			return false;
-		}
-		indirectBlockOffset = rd_i32(sigBlock.data());
-		for (uint32_t i = 0; i < sigsPerBlock && (uint64_t)i + (uint64_t)j * sigsPerBlock < remaining; i++)
+		*out = rd_i32(sigBlock.data());
+		return true;
+	};
+
+	// Single indirect (depth 1): indirect[0] holds block numbers directly.
+	if (remaining > 0 && ino.indirect[0] > 0)
+	{
+		uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
+		for (uint64_t i = 0; i < n; i++)
 		{
-			uint64_t ipos = (uint64_t)indirectBlockOffset * m_hdr.blockSize + (uint64_t)i * 36 + 32;
-			if (!ReadAt(ipos, sigBlock.data(), 4))
+			int32_t val = 0;
+			if (!readEntry(ino.indirect[0], i, &val))
 			{
-				if (err) *err = "cannot read double-indirect block entry";
+				if (err) *err = "cannot read single-indirect block index";
 				return false;
 			}
-			blocks[blockIndexOffset + i] = rd_i32(sigBlock.data());
+			blocks[blockIndexOffset + i] = val;
 		}
-		blockIndexOffset += sigsPerBlock;
+		blockIndexOffset += n;
+		remaining -= n;
 	}
 
-	// Collapse to contiguous if the blocks are sequential (matches the reference: blocks=null).
-	bool contiguous = true;
-	for (size_t i = 1; i < blocks.size(); i++)
+	// Double indirect (depth 2): indirect[1] is a pointer table holding up to entriesPerBlock
+	// pointers; each pointer names a block of block numbers. Bounded by the table capacity — if the
+	// table is exhausted but blocks remain, the triple-indirect level takes over.
+	if (remaining > 0 && ino.indirect[1] > 0)
 	{
-		if (blocks[i - 1] + 1 != blocks[i])
+		uint64_t dCap = std::min<uint64_t>(remaining, entriesPerBlock);
+		for (uint64_t j = 0; j < dCap && remaining > 0; j++)
 		{
-			contiguous = false;
-			break;
+			int32_t childBlock = 0;
+			if (!readEntry(ino.indirect[1], j, &childBlock))
+			{
+				if (err) *err = "cannot read double-indirect pointer";
+				return false;
+			}
+			uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
+			for (uint64_t i = 0; i < n; i++)
+			{
+				int32_t val = 0;
+				if (!readEntry(childBlock, i, &val))
+				{
+					if (err) *err = "cannot read double-indirect block entry";
+					return false;
+				}
+				blocks[blockIndexOffset + i] = val;
+			}
+			blockIndexOffset += n;
+			remaining -= n;
 		}
 	}
-	if (contiguous)
-		blocks.clear();
+
+	// Triple indirect (depth 3): indirect[2] is a pointer table holding up to entriesPerBlock
+	// pointers; each pointer names a block that is itself a depth-2 pointer table (each of whose
+	// entries names a block of block numbers).
+	if (remaining > 0 && ino.indirect[2] > 0)
+	{
+		uint64_t tCap = std::min<uint64_t>(remaining, entriesPerBlock);
+		for (uint64_t j = 0; j < tCap && remaining > 0; j++)
+		{
+			int32_t midTable = 0;
+			if (!readEntry(ino.indirect[2], j, &midTable))
+			{
+				if (err) *err = "cannot read triple-indirect pointer";
+				return false;
+			}
+			// midTable is a depth-2 pointer table: walk its entries, each naming a block of block
+			// numbers.
+			for (uint64_t k = 0; k < entriesPerBlock && remaining > 0; k++)
+			{
+				int32_t childBlock = 0;
+				if (!readEntry(midTable, k, &childBlock))
+				{
+					if (err) *err = "cannot read triple-indirect mid pointer";
+					return false;
+				}
+				uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
+				for (uint64_t i = 0; i < n; i++)
+				{
+					int32_t val = 0;
+					if (!readEntry(childBlock, i, &val))
+					{
+						if (err) *err = "cannot read triple-indirect block entry";
+						return false;
+					}
+					blocks[blockIndexOffset + i] = val;
+				}
+				blockIndexOffset += n;
+				remaining -= n;
+			}
+		}
+	}
+
+	// NOTE: the reference reader collapses a sequential block list to null (blocks=null) and reads
+	// such files contiguously. Here we do NOT collapse: ReadFile chooses the contiguous fast path
+	// from Node.needsBlockList (set at tree-build time), not from the expanded list, so clearing the
+	// list would leave ReadFile indexing into an empty vector. Keep the expanded list as-is.
 	return true;
 }
 
@@ -813,7 +888,10 @@ inline bool Reader::ReadFile(const Node& fh, uint64_t offset, void* buf, size_t 
 			return false;
 		std::string err;
 		if (!ExpandBlockList(m_dinodes[mutableFh.ino], mutableFh.blocks, &err))
+		{
+			if (m_debugRead) fprintf(stderr, "[pfs] ExpandBlockList failed: %s\n", err.c_str());
 			return false;
+		}
 	}
 	uint64_t pos = offset;
 	while (done < avail)

@@ -103,8 +103,11 @@ add_executable(clip_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/clip_test.cpp")
 add_executable(pfs_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pfs_test.cpp")
 target_include_directories(pfs_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_executable(kraken_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kraken_test.cpp")
+target_include_directories(kraken_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()
