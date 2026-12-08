@@ -571,6 +571,7 @@ private:
 	bool m_verify = true;
 	bool m_deleteSource = false; // delete each source after a successful conversion
 	size_t m_optFocus = 0;  // 0=hc_level 1=threads 2=verify 3=delete-source
+	bool m_pendingConvert = false; // set by the S key: start conversion without review
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
@@ -788,7 +789,8 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"Up/Down field · Left/Right change · Tab field · Enter next · Esc back", status::c_reset()));
+				"Up/Down field · Left/Right change · Tab field · ", status::c_green(), "S start",
+				status::c_dim(), " · Enter review · Esc back", status::c_reset()));
 
 			m_screen.draw(lines);
 
@@ -815,6 +817,13 @@ private:
 				else
 					m_deleteSource = !m_deleteSource;
 			}
+			else if (k.key == Key::Char && (k.ch == L's' || k.ch == L'S'))
+			{
+				// Dedicated start key: kick off the conversion immediately, skipping
+				// the review screen. Enter still goes to review for a second look.
+				m_pendingConvert = true;
+				m_mode = Mode::Confirm;
+			}
 			else if (k.key == Key::Enter)
 				m_mode = Mode::Confirm;
 			else if (k.key == Key::Escape)
@@ -824,10 +833,45 @@ private:
 		}
 	}
 
+	// Run the conversion for the current selection. Reached from the Confirm screen
+	// (Enter) or immediately when the Options screen's S key set m_pendingConvert.
+	// Leaves the alternate screen so the engine's progress output prints cleanly,
+	// then shows Results.
+	bool run_conversion(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
+	{
+		int hw = (int)std::thread::hardware_concurrency();
+		if (hw <= 0) hw = 8;
+
+		// Hand off to the engine: leave the alternate screen so its own progress
+		// output prints cleanly to the console.
+		m_screen.exit();
+		int nth = (m_threads <= 0) ? hw : m_threads;
+		m_results.clear();
+		int okCount = 0;
+		for (const auto& sel : m_selected)
+		{
+			status::phase("Converting: " + w2u(sel));
+			int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
+			m_results.emplace_back(w2u(sel), rc);
+			if (rc == 0)
+				okCount++;
+		}
+		m_lastRc = (okCount == (int)m_selected.size()) ? 0 : 1;
+		m_lastMsg = std::to_string(okCount) + " of " + std::to_string(m_selected.size()) + " converted successfully.";
+		m_pendingConvert = false;
+		m_screen.enter();
+		m_mode = Mode::Results;
+		return false;
+	}
+
 	bool confirm(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
 		for (;;)
 		{
+			// Arrived via the dedicated S key on Options: start immediately, no review.
+			if (m_pendingConvert)
+				return run_conversion(convert);
+
 			int hw = (int)std::thread::hardware_concurrency();
 			if (hw <= 0) hw = 8;
 			std::vector<std::string> lines;
@@ -850,27 +894,7 @@ private:
 
 			KeyEvent k = read_key();
 			if (k.key == Key::Enter)
-			{
-				// Hand off to the engine: leave the alternate screen so its own
-				// progress output prints cleanly to the console.
-				m_screen.exit();
-				int nth = (m_threads <= 0) ? hw : m_threads;
-				m_results.clear();
-				int okCount = 0;
-				for (const auto& sel : m_selected)
-				{
-					status::phase("Converting: " + w2u(sel));
-					int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
-					m_results.emplace_back(w2u(sel), rc);
-					if (rc == 0)
-						okCount++;
-				}
-				m_lastRc = (okCount == (int)m_selected.size()) ? 0 : 1;
-				m_lastMsg = std::to_string(okCount) + " of " + std::to_string(m_selected.size()) + " converted successfully.";
-				m_screen.enter();
-				m_mode = Mode::Results;
-				return false;
-			}
+				return run_conversion(convert);
 			if (k.key == Key::Escape)
 			{
 				m_mode = Mode::Options;
