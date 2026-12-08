@@ -830,16 +830,19 @@ private:
 				tui_log("options: S pressed -> pendingConvert, mode=Confirm");
 				m_pendingConvert = true;
 				m_mode = Mode::Confirm;
+				return; // leave the Options loop so the dispatch loop routes to Confirm
 			}
 			else if (k.key == Key::Enter)
 			{
 				tui_log("options: Enter pressed -> mode=Confirm");
 				m_mode = Mode::Confirm;
+				return; // leave the Options loop so the dispatch loop routes to Confirm
 			}
-			else if (k.key == Key::Escape)
+			else if (k.key == Key::Escape || (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q')))
+			{
 				m_mode = Mode::Browse;
-			else if (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q'))
-				m_mode = Mode::Browse;
+				return; // leave the Options loop so the dispatch loop routes to Browse
+			}
 		}
 	}
 
