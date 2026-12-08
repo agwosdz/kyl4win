@@ -106,8 +106,13 @@ target_include_directories(pfs_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_executable(kraken_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kraken_test.cpp")
 target_include_directories(kraken_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+# Round-trip validation against Packwright's reference Kraken encoder. Requires vectors.bin from
+# the oracle harness (see tests/kraken_oracle_test.cpp header); skips cleanly when absent.
+add_executable(kraken_oracle_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kraken_oracle_test.cpp")
+target_include_directories(kraken_oracle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()

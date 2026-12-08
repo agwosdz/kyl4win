@@ -343,7 +343,7 @@ struct LzTable {
 int DecodeBytes(const uint8_t* src, size_t srcLen, size_t sp, size_t srcEnd, size_t outputCap,
                 std::vector<uint8_t>& output, size_t& decodedSize);
 
-Status DecodeSubChunk(const uint8_t* src, size_t srcLen, size_t srcStart,
+Status DecodeSubChunk(const uint8_t* src, size_t srcTotalLen, size_t srcLen, size_t srcStart,
                       uint8_t* outBuf, size_t outBufLen, size_t dstStart, size_t dstLen,
                       bool lzEnable, bool restart, int literalMode);
 
@@ -1174,43 +1174,43 @@ inline int ReadLzTable(const uint8_t* src, size_t srcLen, size_t& sp, size_t src
     int offsScaling = 0;
     std::vector<uint8_t> packedOffsExtra;
     std::vector<uint8_t> packedOffs;
-    int offsCount;
+    size_t offsCount;
 
     if ((src[sp] & 0x80) != 0) {
         // Distances coded with two tables.
         offsScaling = src[sp] - 127;
         sp++;
-        n = DecodeBytes(src, srcLen, sp, srcEnd, (size_t)lzt.CmdStreamSize, packedOffs, (size_t&)offsCount);
+        n = DecodeBytes(src, srcLen, sp, srcEnd, lzt.CmdStreamSize, packedOffs, decCount);
         if (n < 0) return n;
         sp += n;
-        offsCount = (int)decCount;
+        offsCount = decCount;
         if (offsScaling != 1) {
-            n = DecodeBytes(src, srcLen, sp, srcEnd, (size_t)offsCount, tmp, decCount);
+            n = DecodeBytes(src, srcLen, sp, srcEnd, offsCount, tmp, decCount);
             if (n < 0) return n;
             sp += n;
             packedOffsExtra = std::move(tmp);
-            if ((int)decCount != offsCount) return -1;
+            if (decCount != offsCount) return -1;
         }
     } else {
-        n = DecodeBytes(src, srcLen, sp, srcEnd, (size_t)lzt.CmdStreamSize, packedOffs, (size_t&)offsCount);
+        n = DecodeBytes(src, srcLen, sp, srcEnd, lzt.CmdStreamSize, packedOffs, decCount);
         if (n < 0) return n;
         sp += n;
-        offsCount = (int)decCount;
+        offsCount = decCount;
     }
-    lzt.OffsStreamSize = (size_t)offsCount;
+    lzt.OffsStreamSize = offsCount;
 
     // Packed litlen stream (bounded by dst_size / 4).
     std::vector<uint8_t> packedLitLen;
-    int lenCount;
-    n = DecodeBytes(src, srcLen, sp, srcEnd, dstSize >> 2, packedLitLen, (size_t&)lenCount);
+    size_t lenCount;
+    n = DecodeBytes(src, srcLen, sp, srcEnd, dstSize >> 2, packedLitLen, decCount);
     if (n < 0) return n;
     sp += n;
-    lenCount = (int)decCount;
-    lzt.LenStreamSize = (size_t)lenCount;
+    lenCount = decCount;
+    lzt.LenStreamSize = lenCount;
 
     return UnpackOffsets(src, srcLen, sp, srcEnd, excessFlag, excessCount,
-                         packedOffs, offsCount, offsScaling, packedOffsExtra,
-                         packedLitLen, lenCount, lzt.OffsStream, lzt.LenStream)
+                         packedOffs, (int)offsCount, offsScaling, packedOffsExtra,
+                         packedLitLen, (int)lenCount, lzt.OffsStream, lzt.LenStream)
         ? (int)sp
         : -1;
 }
@@ -1257,19 +1257,21 @@ inline Status DecodeBareEntropyBlock(const uint8_t* src, size_t srcLen, size_t s
 
 // ===============================================================================================
 //  DecodeSubChunk — verbatim copy, newLZ, or bare entropy
+//  `srcTotalLen` is the whole payload buffer length (for bounds); `srcLen` is this sub-chunk's
+//  compressed length (the span it occupies at `srcStart`).
 // ===============================================================================================
-inline Status DecodeSubChunk(const uint8_t* src, size_t srcLen, size_t srcStart,
+inline Status DecodeSubChunk(const uint8_t* src, size_t srcTotalLen, size_t srcLen, size_t srcStart,
                              uint8_t* outBuf, size_t outBufLen, size_t dstStart, size_t dstLen,
                              bool lzEnable, bool restart, int literalMode) {
-    if (srcStart + dstLen > outBufLen)
+    if (srcStart + srcLen > srcTotalLen || srcStart + dstLen > outBufLen)
         return Status::Malformed;
     if (srcLen == dstLen) {
         memcpy(outBuf + dstStart, src + srcStart, dstLen);
         return Status::Success;
     }
     return lzEnable
-        ? DecodeChunk(src, srcLen, srcStart, srcLen, outBuf, outBufLen, dstStart, dstLen, restart, literalMode)
-        : DecodeBareEntropyBlock(src, srcLen, srcStart, srcLen, outBuf, outBufLen, dstStart, dstLen);
+        ? DecodeChunk(src, srcTotalLen, srcStart, srcLen, outBuf, outBufLen, dstStart, dstLen, restart, literalMode)
+        : DecodeBareEntropyBlock(src, srcTotalLen, srcStart, srcLen, outBuf, outBufLen, dstStart, dstLen);
 }
 
 } // namespace detail
@@ -1302,7 +1304,10 @@ inline Status DecodeBlock(const uint8_t* payload, size_t payloadLen, int flags, 
     if (chunk1Dst == 0 && chunk1Comp != 0)
         return Status::Malformed;
 
-    Status st = DecodeSubChunk(payload, payloadLen, 0, out, outLen, 0, chunk0Dst,
+    // DecodeSubChunk takes the whole-payload length (for bounds) plus the sub-chunk's own
+    // compressed length (the span it occupies). Passing payloadLen as the sub-chunk length would
+    // let DecodeChunk's srcEnd run past the sub-chunk into the next one.
+    Status st = DecodeSubChunk(payload, payloadLen, chunk0Comp, 0, out, outLen, 0, chunk0Dst,
                                (flags & Chunk0NewLzBit) != 0,
                                /*restart=*/true,
                                (flags & Chunk0SubLitBit) != 0 ? 0 : 1);
@@ -1313,7 +1318,7 @@ inline Status DecodeBlock(const uint8_t* payload, size_t payloadLen, int flags, 
         // Sub-chunk 1 normally continues the same output window, so a newLZ sub-chunk 1 may
         // back-reference sub-chunk 0's bytes; the restart bit instead makes it decode as its own
         // window at position 0, with its own seed and no back-references.
-        st = DecodeSubChunk(payload, payloadLen, chunk0Comp, out, outLen, chunk0Dst, chunk1Dst,
+        st = DecodeSubChunk(payload, payloadLen, chunk1Comp, chunk0Comp, out, outLen, chunk0Dst, chunk1Dst,
                             (flags & Chunk1NewLzBit) != 0,
                             (flags & Chunk1RestartBit) != 0,
                             (flags & Chunk1SubLitBit) != 0 ? 0 : 1);

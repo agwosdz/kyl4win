@@ -49,7 +49,7 @@ static void runSanityChecks()
 		payload.push_back((uint8_t)(len & 0xFF));
 		for (int i = 0; i < len; i++) payload.push_back((uint8_t)(i & 0xFF));
 		std::vector<uint8_t> out(len);
-		kraken::Status st = kraken::detail::DecodeSubChunk(payload.data(), payload.size(), 0,
+		kraken::Status st = kraken::detail::DecodeSubChunk(payload.data(), payload.size(), payload.size(), 0,
 			out.data(), out.size(), 0, len, /*lzEnable=*/false, /*restart=*/true, /*literalMode=*/1);
 		bool ok = st == kraken::Status::Success;
 		for (int i = 0; i < len && ok; i++) if (out[i] != (uint8_t)(i & 0xFF)) ok = false;
@@ -68,7 +68,7 @@ static void runSanityChecks()
 		// chunkType 1 (TANS) -> UnsupportedEntropy. chunkType = (src[sp]>>4)&7 == 1.
 		std::vector<uint8_t> payload = {0x10, 0x00, 0x00, 0x00, 0x00, 0x00};
 		std::vector<uint8_t> out(64);
-		kraken::Status st = kraken::detail::DecodeSubChunk(payload.data(), payload.size(), 0,
+		kraken::Status st = kraken::detail::DecodeSubChunk(payload.data(), payload.size(), payload.size(), 0,
 			out.data(), out.size(), 0, 64, /*lzEnable=*/false, /*restart=*/true, /*literalMode=*/1);
 		check(st == kraken::Status::UnsupportedEntropy, "chunkType 1 (TANS) -> UnsupportedEntropy");
 	}
