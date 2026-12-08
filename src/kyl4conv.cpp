@@ -2427,6 +2427,14 @@ int main()
 			opts.verify = false;
 		else if (a == L"--tui")
 			g_tui = true;
+		else if (a == L"--tui-debug")
+		{
+			// Diagnostic: print the live console state and exit (no TUI, no convert).
+			status::init();
+			tui_app::print_console_state();
+			LocalFree(wargv);
+			return 0;
+		}
 		else if (a == L"--batch")
 			batch = true;
 		else if (a == L"--delete-source")

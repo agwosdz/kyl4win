@@ -813,6 +813,42 @@ private:
 	bool m_quit = false;
 };
 
+// Print the live console state to stderr (diagnostic for rendering problems).
+// Does not touch the screen buffer. Run `kyl4conv.exe --tui-debug` to see it.
+inline void print_console_state()
+{
+	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+	fprintf(stderr, "--- console state ---\n");
+	DWORD mode = 0;
+	BOOL isConsole = GetConsoleMode(h, &mode);
+	fprintf(stderr, "isConsole        : %d\n", (int)isConsole);
+	if (isConsole)
+	{
+		fprintf(stderr, "mode             : 0x%08X\n", mode);
+		fprintf(stderr, "  VT processing  : %d\n", (int)((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) ? 1 : 0));
+		fprintf(stderr, "  PROCESSED_OUT  : %d\n", (int)((mode & ENABLE_PROCESSED_OUTPUT) ? 1 : 0));
+	}
+	fprintf(stderr, "outputCP         : %u\n", GetConsoleOutputCP());
+	fprintf(stderr, "g_isTty          : %d\n", (int)status::g_isTty);
+	fprintf(stderr, "g_useAnsi        : %d\n", (int)status::g_useAnsi);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (GetConsoleScreenBufferInfo(h, &info))
+	{
+		fprintf(stderr, "buffer           : %dx%d\n", info.dwSize.X, info.dwSize.Y);
+		fprintf(stderr, "window           : %dx%d (top-left %d,%d)\n",
+		        info.srWindow.Right - info.srWindow.Left + 1,
+		        info.srWindow.Bottom - info.srWindow.Top + 1,
+		        info.srWindow.Left, info.srWindow.Top);
+		fprintf(stderr, "attributes       : 0x%04X\n", info.wAttributes);
+		fprintf(stderr, "cursor           : (%d,%d)\n", info.dwCursorPosition.X, info.dwCursorPosition.Y);
+	}
+	else
+	{
+		fprintf(stderr, "GetConsoleScreenBufferInfo failed (err %lu)\n", GetLastError());
+	}
+	fprintf(stderr, "--- end ---\n");
+}
+
 // Entry point. Returns 0 on normal quit, 100 if there is no TTY (caller should
 // fall back to the CLI). `convert` performs the actual conversion for one input;
 // the bool is the delete-source flag (the callback removes the source on success).
