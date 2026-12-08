@@ -154,6 +154,8 @@ public:
 			draw(0.0);
 	}
 
+	double total() const { return m_total; }
+
 	void update(double doneBytes)
 	{
 		m_done = doneBytes;
@@ -264,6 +266,66 @@ private:
 	int m_lastTick = -1;
 	bool m_active;
 	std::chrono::steady_clock::time_point m_t0;
+};
+
+// ---- progress adapter (single-line bar OR full-screen TUI) -------------------
+
+// A progress sink used by the pipelines. It wraps a ProgressBar and optionally
+// forwards updates to a second sink (a tui::Dashboard when --tui is active).
+// The pipelines call the same API regardless of display mode:
+//   Progress bar(label, totalBytes)     constructor (dashboard may be nullptr)
+//   update(doneBytes)                   per batch
+//   set_stats(extra line for the TUI)   no-op without a dashboard
+//   finish(summary) / cancel()          terminal states
+template <typename Dash>
+class Progress
+{
+public:
+	Progress(std::string label, double totalBytes, Dash* dash = nullptr)
+		: m_bar(label, totalBytes), m_dash(dash)
+	{
+	}
+
+	void update(double doneBytes)
+	{
+		m_bar.update(doneBytes);
+		if (m_dash)
+			m_dash->update(doneBytes, m_bar.total());
+	}
+
+	void set_stats(const std::string& s)
+	{
+		if (m_dash)
+			m_dash->setStats(s);
+	}
+
+	void finish(const std::string& msg)
+	{
+		if (m_dash)
+		{
+			// TUI mode: the dashboard owns the summary line; the bar only
+			// finalizes its (hidden) single-line state without printing.
+			m_bar.finish("");
+			m_dash->finish(msg);
+		}
+		else
+		{
+			m_bar.finish(msg);
+		}
+	}
+
+	void cancel()
+	{
+		m_bar.cancel();
+		if (m_dash)
+			m_dash->cancel();
+	}
+
+	double total() const { return m_bar.total(); }
+
+private:
+	ProgressBar m_bar;
+	Dash* m_dash; // not owned; lifetime must exceed this object
 };
 
 } // namespace status

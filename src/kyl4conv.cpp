@@ -1,24 +1,33 @@
 // Native Windows port of KytyPS5-Native's kyl4conv (tools/kyl4conv/kyl4conv.cpp).
 //
-// Supports:
+// Input formats (auto-detected), all streaming straight to a KYL4 .lz4.zar with no
+// temp files:
 //   1. Converting a standard zstd ZArchive (.zar) -> KYL4 (.lz4.zar)
 //   2. Packing a directory directly -> KYL4 (.lz4.zar) in a single multi-threaded pass
+//   3. Packing an exFAT image (.exfat)         -> KYL4 (.lz4.zar)
+//   4. Packing an FFPFSC image (.ffpfsc)       -> KYL4 (.lz4.zar)  (inner exFAT)
+//   5. Packing a UFS2 / FFPKG image (.ffpkg)   -> KYL4 (.lz4.zar)
 //
 // Every 64 KiB block is compressed with LZ4-HC, decompressed and byte-compared before writing
 // (disable with --no-verify). Conversions verify the input archive's SHA-256 integrity hash
 // before converting (disable with --no-verify). On any error, the incomplete output file is
 // closed and deleted.
 //
-// Flags (after the required positional arguments):
+// Flags (recognized anywhere on the command line):
+//   hc_level=N      LZ4-HC compression level 2..12 (default 6)
+//   threads=N|auto  worker threads for compression (default: all hardware threads)
 //   --no-verify     skip input integrity verification and per-block round-trip checks
+//   --help, -h, /?  show usage
 
 #include <cstdint>
 #include "zarchive/zarchivecommon.h"
 #include "sha_256.h"
 #include "status.h"
+#include "tui.h"
 #include "exfat.h"
 #include "ffpfsc.h"
 #include "ufs2.h"
+#include "pkg.h"
 #include <lz4.h>
 #include <lz4hc.h>
 #include <zstd.h>
@@ -50,6 +59,26 @@ using namespace _ZARCHIVE;
 
 static constexpr size_t BS = COMPRESSED_BLOCK_SIZE;
 static constexpr uint64_t BATCH = 2048; // 128 MiB uncompressed per batch
+
+// Full-screen TUI mode (--tui). When set, each pipeline creates a tui::Dashboard
+// alongside its progress bar; the dashboard mirrors updates and replaces the
+// single-line bar with a full-screen view. Set once in main() before dispatch.
+static bool g_tui = false;
+
+// Create the progress sink for a pipeline. In TUI mode it also creates a
+// tui::Dashboard (returned via *outDash, owned by the caller); in plain mode
+// the dashboard pointer stays null and the sink is just the ProgressBar.
+static status::Progress<tui::Dashboard> make_progress(const std::string& label, double totalBytes,
+                                                      tui::Dashboard** outDash)
+{
+	if (g_tui)
+	{
+		*outDash = new tui::Dashboard(label);
+		return status::Progress<tui::Dashboard>(label, totalBytes, *outDash);
+	}
+	*outDash = nullptr;
+	return status::Progress<tui::Dashboard>(label, totalBytes, nullptr);
+}
 
 static std::string wide_to_utf8(std::wstring_view w)
 {
@@ -643,7 +672,9 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 
 	// Progress is measured in uncompressed (raw) bytes processed.
 	double totalRaw = nblk * (double)BS;
-	status::ProgressBar bar("Converting", totalRaw);
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Converting", totalRaw, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
@@ -688,6 +719,13 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 			}
 		}
 		bar.update(b1 * (double)BS);
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
 	}
 
 	Footer nf = f;
@@ -720,19 +758,16 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		CloseHandle(ih);
 		return 1;
 	}
-	bar.finish("");
 	CloseHandle(ih);
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-	{
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-		         "Done: %s -> %s (%.1f%% of zstd), %llu blocks stored raw, %s total (%s)",
-		         status::fmt_gb((double)fsize).c_str(), status::fmt_gb((double)out.opos).c_str(),
-		         100.0 * out.opos / fsize, (unsigned long long)rawBlocks,
-		         status::fmt_duration(total).c_str(),
-		         status::fmt_rate(nblk * (double)BS / std::max(total, 1e-6)).c_str());
-		status::ok(buf);
-	}
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s -> %s (%.1f%% of zstd), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)fsize).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         100.0 * out.opos / fsize, (unsigned long long)rawBlocks,
+	         status::fmt_duration(total).c_str(),
+	         status::fmt_rate(nblk * (double)BS / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
 	return 0;
 }
 
@@ -995,7 +1030,9 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		batchOffsets[i] = i * BS;
 
 	// Progress is measured in uncompressed (raw) bytes processed.
-	status::ProgressBar bar("Packing", (double)tb.totalBytes);
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Packing", (double)tb.totalBytes, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
@@ -1032,6 +1069,13 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 			}
 		}
 		bar.update(std::min(b1 * BS, tb.totalBytes));
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
 	}
 
 	if (stream.bytesReadTotal != tb.totalBytes)
@@ -1147,18 +1191,15 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 		out.abort_and_delete();
 		return 1;
 	}
-	bar.finish("");
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = tb.totalBytes ? (100.0 * out.opos / tb.totalBytes) : 0.0;
-	{
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
-		         status::fmt_gb((double)tb.totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
-		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
-		         status::fmt_rate(tb.totalBytes / std::max(total, 1e-6)).c_str());
-		status::ok(buf);
-	}
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)tb.totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+	         status::fmt_rate(tb.totalBytes / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
 	return 0;
 }
 
@@ -1198,6 +1239,23 @@ static bool is_ffpfsc_image(const std::wstring& path)
 	int64_t magic;
 	memcpy(&magic, buf + 8, 8);
 	return magic == 20130315;
+}
+
+// Detect a PS5 package (.pkg / FPKG) by its container magic at offset 0:
+// FIH "7F 46 49 48" (finalized) or LIH "7F 4C 49 48" (debug patch).
+static bool is_pkg_image(const std::wstring& path)
+{
+	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+	                       FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	uint8_t buf[8];
+	DWORD got = 0;
+	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
+	CloseHandle(h);
+	if (!ok || got < 4)
+		return false;
+	return memcmp(buf, pkg::kFihMagic, 4) == 0 || memcmp(buf, pkg::kLihMagic, 4) == 0;
 }
 
 // Detect a UFS2 (FFPKG) image by its superblock magic (0x19540119 at 0x10000+0x55C).
@@ -1371,7 +1429,9 @@ static int pack_exfat(const std::wstring& inPathW, const std::wstring& outPath, 
 	for (uint64_t i = 0; i < BATCH; i++)
 		batchOffsets[i] = i * BS;
 
-	status::ProgressBar bar("Packing exFAT", (double)totalBytes);
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Packing exFAT", (double)totalBytes, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
@@ -1407,6 +1467,13 @@ static int pack_exfat(const std::wstring& inPathW, const std::wstring& outPath, 
 			}
 		}
 		bar.update(std::min(b1 * BS, totalBytes));
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
 	}
 
 	if (stream.bytesReadTotal != totalBytes)
@@ -1521,18 +1588,15 @@ static int pack_exfat(const std::wstring& inPathW, const std::wstring& outPath, 
 		out.abort_and_delete();
 		return 1;
 	}
-	bar.finish("");
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
-	{
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
-		         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
-		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
-		         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
-		status::ok(buf);
-	}
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+	         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
 	return 0;
 }
 
@@ -1666,7 +1730,9 @@ static int pack_ffpfsc(const std::wstring& inPathW, const std::wstring& outPath,
 	for (uint64_t i = 0; i < BATCH; i++)
 		batchOffsets[i] = i * BS;
 
-	status::ProgressBar bar("Packing FFPFSC", (double)totalBytes);
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Packing FFPFSC", (double)totalBytes, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
@@ -1702,6 +1768,13 @@ static int pack_ffpfsc(const std::wstring& inPathW, const std::wstring& outPath,
 			}
 		}
 		bar.update(std::min(b1 * BS, totalBytes));
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
 	}
 
 	if (stream.bytesReadTotal != totalBytes)
@@ -1813,18 +1886,15 @@ static int pack_ffpfsc(const std::wstring& inPathW, const std::wstring& outPath,
 		out.abort_and_delete();
 		return 1;
 	}
-	bar.finish("");
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
-	{
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
-		         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
-		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
-		         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
-		status::ok(buf);
-	}
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+	         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
 	return 0;
 }
 
@@ -1981,7 +2051,9 @@ static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, i
 	for (uint64_t i = 0; i < BATCH; i++)
 		batchOffsets[i] = i * BS;
 
-	status::ProgressBar bar("Packing UFS2", (double)totalBytes);
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Packing UFS2", (double)totalBytes, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
 
 	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
 	{
@@ -2017,6 +2089,13 @@ static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, i
 			}
 		}
 		bar.update(std::min(b1 * BS, totalBytes));
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
 	}
 
 	if (stream.bytesReadTotal != totalBytes)
@@ -2128,19 +2207,65 @@ static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, i
 		out.abort_and_delete();
 		return 1;
 	}
-	bar.finish("");
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
-	{
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-		         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
-		         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
-		         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
-		         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
-		status::ok(buf);
-	}
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+	         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
 	return 0;
+}
+
+// --- PS5 .pkg (debug package) inspection --------------------------------------
+//
+// Reports the package's container structure and CNT metadata without extracting
+// game content. Full .pkg -> KYL4 packing is not implemented: the outer PFS is
+// XTS-encrypted (debug key ladder in pkg_crypto.h, not yet validated end-to-end)
+// and the inner image may be Oodle Kraken compressed (GPL-3.0 decoder, not
+// vendored). Retail packages are refused (console-provisioned key).
+static int inspect_pkg(const std::wstring& inPath)
+{
+	pkg::Reader r;
+	std::string err;
+	if (!r.Open(inPath, &err))
+	{
+		status::fail("Cannot read package: " + err);
+		return 1;
+	}
+
+	char info[512];
+	snprintf(info, sizeof(info),
+	         "PS5 package (%s): %s, format v%u",
+	         r.ContainerType().c_str(),
+	         r.fih().isDebug() ? "debug" : (r.fih().isRetail() ? "retail" : "signed 0x%02x"),
+	         r.fih().formatVersion);
+	status::phase(info);
+	if (!r.contentId().empty())
+		status::phase("Content ID: " + r.contentId());
+
+	size_t nEnc = 0;
+	for (const auto& e : r.entries())
+		if (e.encrypted)
+			nEnc++;
+	snprintf(info, sizeof(info), "%zu metadata entries (%zu encrypted)", r.entries().size(), nEnc);
+	status::phase(info);
+
+	if (!r.HasGameContent())
+	{
+		status::warn("Package carries no extractable game content (metadata only).");
+		status::warn("Nothing to pack; use a .ffpkg / .ffpfsc / .exfat image or a game folder instead.");
+		return 0;
+	}
+
+	status::fail(".pkg game-content extraction is not implemented yet: the outer PFS is XTS-"
+	              "encrypted (debug key ladder pending validation) and the inner image may be "
+	              "Oodle Kraken compressed (GPL-3.0 decoder not vendored).");
+	status::fail("Convert the package contents with Packwright first, or use an already-extracted "
+	              "dump folder / image.");
+	return 1;
 }
 
 static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false, bool isUfs2 = false)
@@ -2211,6 +2336,8 @@ int main()
 			showHelp = true;
 		else if (a == L"--no-verify")
 			opts.verify = false;
+		else if (a == L"--tui")
+			g_tui = true;
 		else if (a.size() >= 10 && _wcsnicmp(a.c_str(), L"hc_level=", 9) == 0)
 		{
 			level = _wtoi(a.c_str() + 9);
@@ -2231,11 +2358,12 @@ int main()
 	if (showHelp || pos.empty())
 	{
 		fprintf(showHelp ? stdout : stderr,
-		        "usage: %s <in.zar | in.exfat | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
+		        "usage: %s <in.zar | in.exfat | in.ffpfsc | in.ffpkg | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
 		        "options:\n"
 		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
 		        "  threads=N|auto  worker threads for compression (default: all %d hardware threads)\n"
 		        "  --no-verify     skip input integrity verification and per-block round-trip checks\n"
+		        "  --tui           full-screen progress dashboard instead of the single-line bar\n"
 		        "  --help, -h, /?  show this help\n"
 		        "\n"
 		        "output naming (when [out.lz4.zar] is omitted):\n"
@@ -2295,6 +2423,7 @@ int main()
 	bool isExfat = false;
 	bool isFfpfsc = false;
 	bool isUfs2 = false;
+	bool isPkg = false;
 	if (isFile && !isDir)
 	{
 		isExfat = is_exfat_image(inPath);
@@ -2302,6 +2431,15 @@ int main()
 			isFfpfsc = is_ffpfsc_image(inPath);
 		if (!isExfat && !isFfpfsc)
 			isUfs2 = is_ufs2_image(inPath);
+		if (!isExfat && !isFfpfsc && !isUfs2)
+			isPkg = is_pkg_image(inPath);
+	}
+	if (isPkg)
+	{
+		// .pkg inputs are inspected, not packed (see inspect_pkg).
+		int rc = inspect_pkg(inPath);
+		pauseIfOwnConsole();
+		return rc;
 	}
 
 	if (autoOut)
