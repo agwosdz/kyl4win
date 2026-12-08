@@ -89,8 +89,17 @@ add_executable(zarchive_cli "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/sr
 set_target_properties(zarchive_cli PROPERTIES OUTPUT_NAME "zarchive")
 target_link_libraries(zarchive_cli PRIVATE zarchive)
 
+# Standalone tests (not part of the shipped binaries).
+add_executable(pkg_crypto_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pkg_crypto_test.cpp")
+target_include_directories(pkg_crypto_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(pkg_crypto_test PRIVATE bcrypt)
+
+add_executable(tui_demo "${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_demo.cpp")
+target_include_directories(tui_demo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(tui_demo PRIVATE kernel32)
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()
