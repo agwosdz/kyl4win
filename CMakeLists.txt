@@ -98,8 +98,10 @@ add_executable(tui_demo "${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_demo.cpp")
 target_include_directories(tui_demo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(tui_demo PRIVATE kernel32)
 
+add_executable(clip_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/clip_test.cpp")
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()

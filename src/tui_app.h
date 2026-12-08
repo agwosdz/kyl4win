@@ -154,9 +154,14 @@ public:
 		return 24;
 	}
 
-	// Draw `lines` (already plain text; ANSI codes allowed). Pads each to the
-	// full width, fills the remainder of the screen with blanks, and writes the
-	// whole frame in one fwrite. The final row ends with '\r' (no scroll).
+	// Draw `lines` (plain text; ANSI escape codes allowed). Each line is
+	// truncated to `w` VISIBLE columns (ANSI escape sequences and UTF-8
+	// continuation bytes are not counted as columns), padded with spaces to the
+	// full width, and the whole frame is written in one fwrite. The final row
+	// ends with '\r' (no scroll). This is ANSI-aware: padding is measured in
+	// visible columns, and truncation never lands inside an escape sequence or
+	// splits a UTF-8 codepoint — otherwise a dangling "\x1b[" would bleed color
+	// across the rest of the frame (the "black/garbage" rendering bug).
 	void draw(const std::vector<std::string>& lines)
 	{
 		if (!m_in)
@@ -165,7 +170,7 @@ public:
 		int h = height();
 
 		std::string frame;
-		frame.reserve((size_t)h * (size_t)(w + 8));
+		frame.reserve((size_t)h * (size_t)(w + 16));
 		if (m_first)
 		{
 			frame += "\x1b[2J";
@@ -176,11 +181,11 @@ public:
 		int used = 0;
 		for (; used < h && used < (int)lines.size(); ++used)
 		{
-			const std::string& s = lines[used];
-			// Clip to width on a UTF-8 boundary (never split a codepoint).
-			std::string clipped = clip_utf8(s, (size_t)w);
-			frame += clipped;
-			size_t pad = clipped.size() < (size_t)w ? (size_t)w - clipped.size() : 0;
+			std::string rendered = clip_visible(lines[used], (size_t)w);
+			frame += rendered;
+			// Pad by the number of VISIBLE columns still missing.
+			size_t vis = visible_width(rendered);
+			size_t pad = vis < (size_t)w ? (size_t)w - vis : 0;
 			frame.append(pad, ' ');
 		}
 		while (used < h)
@@ -196,16 +201,107 @@ public:
 	}
 
 private:
-	// Truncate to at most `max` bytes without splitting a UTF-8 sequence.
-	static std::string clip_utf8(const std::string& s, size_t max)
+	// Number of printable columns in `s`, ignoring ANSI escape sequences
+	// (ESC [ ... final-byte) and counting each UTF-8 codepoint as one column.
+	static size_t visible_width(const std::string& s)
 	{
-		if (s.size() <= max)
+		size_t cols = 0;
+		size_t i = 0;
+		while (i < s.size())
+		{
+			unsigned char c = static_cast<unsigned char>(s[i]);
+			if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
+			{
+				// Skip the escape sequence: ESC [ parameter bytes (0x30-0x3F)
+				// and intermediate bytes (0x20-0x2F), up to a final byte (0x40-0x7E).
+				i += 2;
+				while (i < s.size() && (s[i] < 0x40))
+					++i;
+				if (i < s.size())
+					++i; // consume the final byte
+				continue;
+			}
+			if ((c & 0x80) == 0)
+			{
+				++cols; // ASCII
+				++i;
+			}
+			else if ((c & 0xE0) == 0xC0)
+			{
+				++cols; ++i; // 2-byte sequence (skip continuations below)
+				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
+					++i;
+			}
+			else if ((c & 0xF0) == 0xE0)
+			{
+				++cols; ++i;
+				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
+					++i;
+			}
+			else if ((c & 0xF8) == 0xF0)
+			{
+				++cols; ++i;
+				while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
+					++i;
+			}
+			else
+			{
+				++i; // stray continuation/invalid byte: skip, count nothing
+			}
+		}
+		return cols;
+	}
+
+	// Truncate `s` to at most `max` VISIBLE columns, never landing inside an
+	// ANSI escape sequence or splitting a UTF-8 codepoint. ANSI sequences that
+	// begin before the cut are kept (so color state stays balanced); printable
+	// content past the cut is dropped.
+	static std::string clip_visible(const std::string& s, size_t max)
+	{
+		if (visible_width(s) <= max)
 			return s;
-		size_t cut = max;
-		// Back up if we landed mid-sequence (continuation bytes are 10xxxxxx).
-		while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80)
-			--cut;
-		return s.substr(0, cut);
+		std::string out;
+		out.reserve(s.size());
+		size_t cols = 0;
+		size_t i = 0;
+		while (i < s.size())
+		{
+			unsigned char c = static_cast<unsigned char>(s[i]);
+			if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
+			{
+				// Always pass escape sequences through (they don't take columns).
+				size_t start = i;
+				i += 2;
+				while (i < s.size() && (s[i] < 0x40))
+					++i;
+				if (i < s.size())
+					++i;
+				out.append(s, start, i - start);
+				continue;
+			}
+			if (cols >= max)
+				break; // no more room for printable content
+			if ((c & 0x80) == 0)
+			{
+				out.push_back(s[i]);
+				++cols;
+				++i;
+			}
+			else
+			{
+				// Multi-byte codepoint: copy it whole if it fits.
+				size_t seqLen = 1;
+				if ((c & 0xE0) == 0xC0) seqLen = 2;
+				else if ((c & 0xF0) == 0xE0) seqLen = 3;
+				else if ((c & 0xF8) == 0xF0) seqLen = 4;
+				if (i + seqLen > s.size())
+					break; // truncated sequence at the end: drop it
+				out.append(s, i, seqLen);
+				++cols;
+				i += seqLen;
+			}
+		}
+		return out;
 	}
 
 	bool m_in = false;
@@ -291,9 +387,11 @@ class App
 public:
 	explicit App(Screen& screen) : m_screen(screen) {}
 
-	// Main loop. `convert` runs the engine for a chosen input and returns its
-	// exit code (0 = success). Returns 0 on quit.
-	int run(std::function<int(const std::wstring&, int, int, bool)> convert)
+	// Main loop. `convert` runs the engine for one chosen input and returns its
+	// exit code (0 = success). When `deleteSource` is set, the callback is also
+	// responsible for removing the source after a successful conversion.
+	// Returns 0 on quit.
+	int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
 		m_screen.enter();
 		m_cwd = fs::current_path();
@@ -324,14 +422,17 @@ private:
 	size_t m_cursor = 0;
 	size_t m_scroll = 0;
 
-	std::wstring m_selPath; // chosen input
+	std::vector<std::wstring> m_selected; // chosen inputs (one or many)
+	bool m_selectMode = false;            // true once >=1 item is toggled in
 	int m_level = 6;
 	int m_threads = 0;      // 0 = auto (hardware concurrency)
 	bool m_verify = true;
-	size_t m_optFocus = 0;  // 0=hc_level 1=threads 2=verify
+	bool m_deleteSource = false; // delete each source after a successful conversion
+	size_t m_optFocus = 0;  // 0=hc_level 1=threads 2=verify 3=delete-source
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
+	std::vector<std::pair<std::string, int>> m_results; // (input name, rc) per batch item
 
 	static constexpr int kLevelMin = 2;
 	static constexpr int kLevelMax = 12;
@@ -408,8 +509,10 @@ private:
 				m_scroll = m_cursor - (size_t)listH + 1;
 
 			std::vector<std::string> lines;
-			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  select an input" + status::c_reset());
+			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  select inputs" + status::c_reset());
 			lines.push_back(line_of(" ", status::c_dim(), "Path: ", m_cwd.string(), status::c_reset()));
+			if (!m_selected.empty())
+				lines.push_back(line_of(" ", status::c_green(), std::to_string(m_selected.size()) + " selected", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
 
 			int shown = 0;
@@ -417,7 +520,10 @@ private:
 			{
 				const Entry& e = m_entries[i];
 				bool cur = (i == m_cursor);
+				std::wstring full = m_cwd / e.name;
+				bool sel = std::find(m_selected.begin(), m_selected.end(), full) != m_selected.end();
 				std::string marker = cur ? "> " : "  ";
+				std::string check = sel ? line_of(status::c_green(), "[x]", status::c_reset()) : "[ ]";
 				std::string name = w2u(e.name);
 				std::string right;
 				if (e.isParent)
@@ -426,11 +532,11 @@ private:
 					right = "<dir>";
 				else
 					right = status::fmt_bytes((double)e.size);
-				// Compose: marker + name ... tag/size
-				std::string line = marker + name;
+				// Compose: marker + check + name ... tag/size
+				std::string line = marker + check + " " + name;
 				std::string meta = e.isDir ? std::string(status::c_cyan()) + e.tag + status::c_reset()
 				                       : std::string(status::c_dim()) + e.tag + "  " + right + status::c_reset();
-				int pad = 52 - (int)name.size();
+				int pad = 50 - (int)name.size();
 				if (pad < 1) pad = 1;
 				line += std::string((size_t)pad, ' ');
 				line += meta;
@@ -441,16 +547,34 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"Up/Down move · Enter open/select · Esc/Backspace up · q quit", status::c_reset()));
+				"Up/Down move · Space toggle · Enter convert selection · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
 			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
+			else if (k.key == Key::Char && k.ch == L' ')
+			{
+				// Space toggles the current entry into/out of the selection.
+				if (!m_entries.empty() && !m_entries[m_cursor].isParent)
+				{
+					std::wstring full = m_cwd / m_entries[m_cursor].name;
+					auto it = std::find(m_selected.begin(), m_selected.end(), full);
+					if (it != m_selected.end())
+						m_selected.erase(it);
+					else
+						m_selected.push_back(full);
+				}
+			}
 			else if (k.key == Key::Escape || k.key == Key::Backspace)
 			{
-				if (!m_entries.empty() && m_entries[m_cursor].isParent)
+				if (!m_selected.empty())
+				{
+					// Esc first clears the selection, then navigates up.
+					m_selected.clear();
+				}
+				else if (!m_entries.empty() && m_entries[m_cursor].isParent)
 					go_up();
 				else if (m_cwd.has_parent_path())
 					go_up();
@@ -462,6 +586,13 @@ private:
 				if (m_entries.empty())
 					continue;
 				const Entry& e = m_entries[m_cursor];
+				if (!m_selected.empty())
+				{
+					// A selection exists: Enter converts the whole selection.
+					m_mode = Mode::Options;
+					m_optFocus = 0;
+					return false;
+				}
 				if (e.isParent)
 				{
 					go_up();
@@ -473,7 +604,9 @@ private:
 				}
 				else
 				{
-					m_selPath = m_cwd / e.name;
+					// No selection: Enter selects just this file.
+					m_selected.clear();
+					m_selected.push_back(m_cwd / e.name);
 					m_mode = Mode::Options;
 					m_optFocus = 0;
 					return false;
@@ -493,7 +626,10 @@ private:
 		{
 			std::vector<std::string> lines;
 			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  options" + status::c_reset());
-			lines.push_back(line_of(" ", status::c_dim(), "Input: ", w2u(m_selPath), status::c_reset()));
+			if (m_selected.size() == 1)
+				lines.push_back(line_of(" ", status::c_dim(), "Input: ", w2u(m_selected[0]), status::c_reset()));
+			else
+				lines.push_back(line_of(" ", status::c_dim(), std::to_string(m_selected.size()) + " inputs selected", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
 
 			auto row = [&](size_t idx, const std::string& label, const std::string& value)
@@ -506,6 +642,7 @@ private:
 			row(0, "hc_level", std::to_string(m_level) + "  (2..12)");
 			row(1, "threads", (m_threads <= 0 ? "auto (" + std::to_string(hw) + ")" : std::to_string(m_threads)));
 			row(2, "verify", m_verify ? "on" : "off");
+			row(3, "delete-source", m_deleteSource ? line_of(status::c_red(), "ON", status::c_reset()) : "off");
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
@@ -514,9 +651,9 @@ private:
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
-			if (k.key == Key::Up)   m_optFocus = (m_optFocus + 2) % 3;
-			else if (k.key == Key::Down) m_optFocus = (m_optFocus + 1) % 3;
-			else if (k.key == Key::Tab)  m_optFocus = (m_optFocus + 1) % 3;
+			if (k.key == Key::Up)   m_optFocus = (m_optFocus + 3) % 4;
+			else if (k.key == Key::Down) m_optFocus = (m_optFocus + 1) % 4;
+			else if (k.key == Key::Tab)  m_optFocus = (m_optFocus + 1) % 4;
 			else if (k.key == Key::Left || k.key == Key::Right)
 			{
 				int dir = (k.key == Key::Right) ? 1 : -1;
@@ -531,8 +668,10 @@ private:
 					if (nv > hw * 2) nv = hw * 2;
 					m_threads = nv;
 				}
-				else
+				else if (m_optFocus == 2)
 					m_verify = !m_verify;
+				else
+					m_deleteSource = !m_deleteSource;
 			}
 			else if (k.key == Key::Enter)
 				m_mode = Mode::Confirm;
@@ -543,7 +682,7 @@ private:
 		}
 	}
 
-	bool confirm(std::function<int(const std::wstring&, int, int, bool)> convert)
+	bool confirm(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
 		for (;;)
 		{
@@ -552,11 +691,17 @@ private:
 			std::vector<std::string> lines;
 			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  confirm" + status::c_reset());
 			lines.push_back(" " + std::string(40, '-'));
-			lines.push_back(" Input    : " + w2u(m_selPath));
-			lines.push_back(line_of(" Output   : ", status::c_dim(), "(auto — next to the input)", status::c_reset()));
+			if (m_selected.size() == 1)
+				lines.push_back(" Input    : " + w2u(m_selected[0]));
+			else
+				lines.push_back(" Input    : " + std::to_string(m_selected.size()) + " selected");
+			lines.push_back(line_of(" Output   : ", status::c_dim(), "(auto — next to each input)", status::c_reset()));
 			lines.push_back(" hc_level : " + std::to_string(m_level));
 			lines.push_back(" threads  : " + (m_threads <= 0 ? "auto (" + std::to_string(hw) + ")" : std::to_string(m_threads)));
 			lines.push_back(" verify   : " + std::string(m_verify ? "on" : "off"));
+			if (m_deleteSource)
+				lines.push_back(line_of(" ", status::c_red(), "delete-source: ON", status::c_reset(),
+				                      status::c_dim(), "  (sources removed after success)", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(), "Enter convert · Esc back · q quit", status::c_reset()));
 			m_screen.draw(lines);
@@ -568,9 +713,18 @@ private:
 				// progress output prints cleanly to the console.
 				m_screen.exit();
 				int nth = (m_threads <= 0) ? hw : m_threads;
-				m_lastRc = convert(m_selPath, m_level, nth, m_verify);
-				m_lastMsg = (m_lastRc == 0) ? "Conversion finished successfully."
-				                            : "Conversion failed or was cancelled (exit code " + std::to_string(m_lastRc) + ").";
+				m_results.clear();
+				int okCount = 0;
+				for (const auto& sel : m_selected)
+				{
+					status::phase("Converting: " + w2u(sel));
+					int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
+					m_results.emplace_back(w2u(sel), rc);
+					if (rc == 0)
+						okCount++;
+				}
+				m_lastRc = (okCount == (int)m_selected.size()) ? 0 : 1;
+				m_lastMsg = std::to_string(okCount) + " of " + std::to_string(m_selected.size()) + " converted successfully.";
 				m_screen.enter();
 				m_mode = Mode::Results;
 				return false;
@@ -594,6 +748,13 @@ private:
 			lines.push_back(" " + std::string(status::c_green()) + "OK" + status::c_reset() + "  " + m_lastMsg);
 		else
 			lines.push_back(" " + std::string(status::c_red()) + "FAIL" + status::c_reset() + "  " + m_lastMsg);
+		// Per-item results (batch): one line each, OK/FAIL + the input name.
+		for (const auto& [name, rc] : m_results)
+		{
+			std::string mark = (rc == 0) ? line_of(status::c_green(), "OK", status::c_reset())
+			                             : line_of(status::c_red(), "FAIL", status::c_reset());
+			lines.push_back(line_of("   ", mark, "  ", name));
+		}
 		lines.push_back(" " + std::string(status::c_dim()) + "Output archive: <input name>.lz4.zar" + status::c_reset());
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
@@ -606,6 +767,7 @@ private:
 			return;
 		}
 		m_mode = Mode::Browse;
+		m_selected.clear();
 		refresh();
 	}
 
@@ -613,8 +775,9 @@ private:
 };
 
 // Entry point. Returns 0 on normal quit, 100 if there is no TTY (caller should
-// fall back to the CLI). `convert` performs the actual conversion.
-inline int run(std::function<int(const std::wstring&, int, int, bool)> convert)
+// fall back to the CLI). `convert` performs the actual conversion for one input;
+// the bool is the delete-source flag (the callback removes the source on success).
+inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 {
 	if (!status::g_isTty || !status::g_useAnsi)
 		return 100;

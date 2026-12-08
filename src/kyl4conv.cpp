@@ -2294,6 +2294,92 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 	return p + L".lz4.zar";
 }
 
+// Convert one input to a KYL4 .lz4.zar. Performs format detection, derives the
+// output path (or uses an explicit one), announces it, guards against overwriting
+// the input, and dispatches to the right pipeline. Returns the pipeline's exit
+// code (0 = success). Shared by the CLI (single + --batch) and the TUI app.
+//
+//   explicitOut : if non-empty, write here instead of deriving a name.
+//   autoOut     : true when the output name was derived (enables the overwrite
+//                 prompt and the "(input filename...)" annotation).
+//   promptOverwrite : ask before replacing an existing output (CLI single mode).
+static int convert_one(const std::wstring& inPath, const std::wstring& explicitOut,
+                       int level, int nth, const ConvertOptions& opts,
+                       bool autoOut, bool promptOverwrite)
+{
+	std::error_code ec;
+	bool isDir = fs::is_directory(inPath, ec);
+	bool isFile = !isDir && fs::is_regular_file(inPath, ec);
+	if (!isDir && !isFile)
+	{
+		status::fail("input not found: " + wide_to_utf8(inPath));
+		return 1;
+	}
+
+	// Detect image formats among regular-file inputs.
+	bool isExfat = false;
+	bool isFfpfsc = false;
+	bool isUfs2 = false;
+	bool isPkg = false;
+	if (isFile)
+	{
+		isExfat = is_exfat_image(inPath);
+		if (!isExfat)
+			isFfpfsc = is_ffpfsc_image(inPath);
+		if (!isExfat && !isFfpfsc)
+			isUfs2 = is_ufs2_image(inPath);
+		if (!isExfat && !isFfpfsc && !isUfs2)
+			isPkg = is_pkg_image(inPath);
+	}
+	if (isPkg)
+	{
+		// .pkg inputs are inspected, not packed (see inspect_pkg).
+		return inspect_pkg(inPath);
+	}
+
+	std::wstring outPath = explicitOut.empty()
+	                        ? derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2)
+	                        : explicitOut;
+	// Announce the resolved output path so the user always knows where the
+	// archive will be written.
+	{
+		std::string msg = "Output: " + wide_to_utf8(outPath);
+		if (autoOut && !isDir)
+			msg += "  (input filename, extension replaced with .lz4.zar)";
+		else if (autoOut && isDir)
+			msg += "  (folder name + .lz4.zar)";
+		status::phase(msg);
+	}
+
+	if (autoOut && promptOverwrite && fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
+	{
+		printf("Output file already exists. Overwrite? [y/N]: ");
+		fflush(stdout);
+		char ans[16]{};
+		if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y'))
+		{
+			printf("Cancelled.\n");
+			return 1;
+		}
+	}
+
+	if (fs::exists(outPath, ec) && fs::equivalent(inPath, outPath, ec))
+	{
+		status::fail("input and output paths must be different");
+		return 1;
+	}
+
+	if (isDir)
+		return pack_dir(inPath, outPath, level, nth, opts);
+	if (isExfat)
+		return pack_exfat(inPath, outPath, level, nth, opts);
+	if (isFfpfsc)
+		return pack_ffpfsc(inPath, outPath, level, nth, opts);
+	if (isUfs2)
+		return pack_ufs2(inPath, outPath, level, nth, opts);
+	return convert_zar(inPath, outPath, level, nth, opts);
+}
+
 int main()
 {
 	SetConsoleOutputCP(CP_UTF8);
@@ -2327,6 +2413,8 @@ int main()
 	std::vector<std::wstring> pos;
 	ConvertOptions opts;
 	bool showHelp = false;
+	bool batch = false;        // --batch: every positional is an input
+	bool deleteSource = false; // --delete-source: remove the input after a verified conversion
 	int level = 6;
 	int nth = defaultThreads;
 	bool levelSet = false, nthSet = false;
@@ -2339,6 +2427,10 @@ int main()
 			opts.verify = false;
 		else if (a == L"--tui")
 			g_tui = true;
+		else if (a == L"--batch")
+			batch = true;
+		else if (a == L"--delete-source")
+			deleteSource = true;
 		else if (a.size() >= 10 && _wcsnicmp(a.c_str(), L"hc_level=", 9) == 0)
 		{
 			level = _wtoi(a.c_str() + 9);
@@ -2362,39 +2454,24 @@ int main()
 	if (g_tui && pos.empty() && !showHelp)
 	{
 		int hw = defaultThreads;
-		auto convertFn = [hw](const std::wstring& in, int lvl, int nth, bool verify) -> int
+		auto convertFn = [hw](const std::wstring& in, int lvl, int nth, bool verify, bool delSource) -> int
 		{
 			ConvertOptions o;
 			o.verify = verify;
-			std::error_code ec;
-			bool isDir = fs::is_directory(in, ec);
-			bool isFile = !isDir && fs::is_regular_file(in, ec);
-			if (!isDir && !isFile)
+			int rc = convert_one(in, std::wstring(), lvl, nth, o, /*autoOut=*/true, /*promptOverwrite=*/false);
+			if (rc == 0 && delSource)
 			{
-				status::fail("input not found: " + wide_to_utf8(in));
-				return 1;
+				// Only delete after a successful conversion; warn first.
+				status::warn("Deleting source after successful conversion: " + wide_to_utf8(in));
+				std::error_code dec;
+				if (fs::is_directory(in, dec))
+					fs::remove_all(in, dec);
+				else
+					fs::remove(in, dec);
+				if (dec)
+					status::warn("Could not delete source: " + dec.message());
 			}
-			bool isExfat = false, isFfpfsc = false, isUfs2 = false, isPkg = false;
-			if (isFile)
-			{
-				isExfat = is_exfat_image(in);
-				if (!isExfat) isFfpfsc = is_ffpfsc_image(in);
-				if (!isExfat && !isFfpfsc) isUfs2 = is_ufs2_image(in);
-				if (!isExfat && !isFfpfsc && !isUfs2) isPkg = is_pkg_image(in);
-			}
-			if (isPkg)
-				return inspect_pkg(in);
-			std::wstring out = derive_default_output(in, isDir, isExfat, isFfpfsc, isUfs2);
-			status::phase("Output: " + wide_to_utf8(out));
-			if (isDir)
-				return pack_dir(in, out, lvl, nth, o);
-			if (isExfat)
-				return pack_exfat(in, out, lvl, nth, o);
-			if (isFfpfsc)
-				return pack_ffpfsc(in, out, lvl, nth, o);
-			if (isUfs2)
-				return pack_ufs2(in, out, lvl, nth, o);
-			return convert_zar(in, out, lvl, nth, o);
+			return rc;
 		};
 		int rc = tui_app::run(convertFn);
 		if (rc == 100)
@@ -2414,11 +2491,17 @@ int main()
 	{
 		fprintf(showHelp ? stdout : stderr,
 		        "usage: %s <in.zar | in.exfat | in.ffpfsc | in.ffpkg | game_folder> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n"
+		        "       %s --batch <input1> <input2> ... [flags]         (convert many inputs)\n"
 		        "options:\n"
 		        "  hc_level=N      LZ4-HC compression level %d..%d (default 6; higher = better ratio, slower)\n"
 		        "  threads=N|auto  worker threads for compression (default: all %d hardware threads)\n"
 		        "  --no-verify     skip input integrity verification and per-block round-trip checks\n"
+		        "  --batch         treat every positional argument as an input; each gets its own\n"
+		        "                  .lz4.zar; a failure on one does not stop the rest (summary at end)\n"
+		        "  --delete-source delete each source input after its conversion SUCCEEDS (asks for\n"
+		        "                  a typed DELETE confirmation first; irreversible)\n"
 		        "  --tui           full-screen progress dashboard instead of the single-line bar\n"
+		        "                  (with no input: launches the interactive TUI app)\n"
 		        "  --help, -h, /?  show this help\n"
 		        "\n"
 		        "output naming (when [out.lz4.zar] is omitted):\n"
@@ -2428,26 +2511,13 @@ int main()
 		        "The resolved output path is always printed before conversion starts.\n"
 		        "\n"
 		        "Tip: you can also drag and drop a .zar / .exfat file or game folder onto kyl4conv.exe.\n",
-		        wide_to_utf8(wargv[0]).c_str(), (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
+		        wide_to_utf8(wargv[0]).c_str(), wide_to_utf8(wargv[0]).c_str(),
+		        (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
 		LocalFree(wargv);
 		if (!showHelp)
 			pauseIfOwnConsole();
 		return showHelp ? 0 : 2;
 	}
-
-	std::wstring inPath = pos[0];
-	std::wstring outPath;
-	bool autoOut = (pos.size() == 1);
-	if (!autoOut)
-	{
-		outPath = pos[1];
-		// Positional fallback (legacy usage): <in> <out> [level] [threads]
-		if (!levelSet && pos.size() > 2)
-			level = _wtoi(pos[2].c_str());
-		if (!nthSet && pos.size() > 3)
-			nth = _wtoi(pos[3].c_str());
-	}
-	LocalFree(wargv);
 
 	if (levelSet && (level < (int)LZ4HC_CLEVEL_MIN || level > (int)LZ4HC_CLEVEL_MAX))
 	{
@@ -2463,89 +2533,96 @@ int main()
 	}
 	level = std::clamp(level, (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX);
 	nth = std::max(1, std::min(nth, (int)std::thread::hardware_concurrency() * 2));
+	LocalFree(wargv);
 
-	std::error_code ec;
-	bool isDir = fs::is_directory(inPath, ec);
-	bool isFile = !isDir && fs::is_regular_file(inPath, ec);
-	if (!isDir && !isFile)
+	// --delete-source removes the input after a successful conversion. It is
+	// destructive, so require an explicit confirmation before doing anything.
+	if (deleteSource)
 	{
-		fprintf(stderr, "input not found: %s\n", wide_to_utf8(inPath).c_str());
-		pauseIfOwnConsole();
-		return 1;
-	}
-
-	// Detect image formats among regular-file inputs.
-	bool isExfat = false;
-	bool isFfpfsc = false;
-	bool isUfs2 = false;
-	bool isPkg = false;
-	if (isFile && !isDir)
-	{
-		isExfat = is_exfat_image(inPath);
-		if (!isExfat)
-			isFfpfsc = is_ffpfsc_image(inPath);
-		if (!isExfat && !isFfpfsc)
-			isUfs2 = is_ufs2_image(inPath);
-		if (!isExfat && !isFfpfsc && !isUfs2)
-			isPkg = is_pkg_image(inPath);
-	}
-	if (isPkg)
-	{
-		// .pkg inputs are inspected, not packed (see inspect_pkg).
-		int rc = inspect_pkg(inPath);
-		pauseIfOwnConsole();
-		return rc;
-	}
-
-	if (autoOut)
-	{
-		outPath = derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2);
-	}
-	// Announce the resolved output path so the user always knows where the
-	// archive will be written (explicit mode included).
-	{
-		std::string msg = "Output: " + wide_to_utf8(outPath);
-		if (autoOut && !isDir)
-			msg += "  (input filename, extension replaced with .lz4.zar)";
-		else if (autoOut && isDir)
-			msg += "  (folder name + .lz4.zar)";
-		status::phase(msg);
-	}
-
-	if (autoOut)
-	{
-		if (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
+		printf("WARNING: --delete-source will PERMANENTLY DELETE each source input\n");
+		printf("(files, or folders and everything inside them) after its conversion\n");
+		printf("succeeds. This cannot be undone. The archive is verified first, but the\n");
+		printf("original will be gone. Type DELETE to continue, anything else to abort: ");
+		fflush(stdout);
+		char ans[32]{};
+		if (!fgets(ans, sizeof(ans), stdin) || strcmp(ans, "DELETE\n") != 0)
 		{
-			printf("Output file already exists. Overwrite? [y/N]: ");
-			fflush(stdout);
-			char ans[16]{};
-			if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y'))
-			{
-				printf("Cancelled.\n");
-				pauseIfOwnConsole();
-				return 1;
-			}
+			printf("Aborted (source files kept).\n");
+			pauseIfOwnConsole();
+			return 1;
 		}
 	}
 
-	if (fs::exists(outPath, ec) && fs::equivalent(inPath, outPath, ec))
+	int rc = 0;
+	if (batch)
 	{
-		fprintf(stderr, "input and output paths must be different\n");
-		pauseIfOwnConsole();
-		return 1;
+		// Every positional argument is an input; each gets its derived output.
+		// A failure on one input does not stop the others; a summary is printed.
+		status::phase("Batch: " + std::to_string(pos.size()) + " input(s)");
+		int okCount = 0, failCount = 0;
+		for (size_t i = 0; i < pos.size(); i++)
+		{
+			status::phase("[" + std::to_string(i + 1) + "/" + std::to_string(pos.size()) + "] " +
+			              wide_to_utf8(pos[i]));
+			int r = convert_one(pos[i], std::wstring(), level, nth, opts, /*autoOut=*/true,
+			                    /*promptOverwrite=*/false);
+			if (r == 0)
+			{
+				okCount++;
+				if (deleteSource)
+				{
+					status::warn("Deleting source: " + wide_to_utf8(pos[i]));
+					std::error_code dec;
+					if (fs::is_directory(pos[i], dec))
+						fs::remove_all(pos[i], dec);
+					else
+						fs::remove(pos[i], dec);
+					if (dec)
+						status::warn("Could not delete source: " + dec.message());
+				}
+			}
+			else
+			{
+				failCount++;
+				status::fail("FAILED (" + wide_to_utf8(pos[i]) + ") — continuing with next input");
+			}
+		}
+		char summary[128];
+		snprintf(summary, sizeof(summary), "Batch done: %d ok, %d failed (of %zu)", okCount, failCount, pos.size());
+		if (failCount == 0)
+			status::ok(summary);
+		else
+			status::fail(summary);
+		rc = (failCount == 0) ? 0 : 1;
 	}
-
-	int rc;
-	if (isDir)
-		rc = pack_dir(inPath, outPath, level, nth, opts);
-	else if (isExfat)
-		rc = pack_exfat(inPath, outPath, level, nth, opts);
-	else if (isFfpfsc)
-		rc = pack_ffpfsc(inPath, outPath, level, nth, opts);
-	else if (isUfs2)
-		rc = pack_ufs2(inPath, outPath, level, nth, opts);
 	else
-		rc = convert_zar(inPath, outPath, level, nth, opts);
+	{
+		// Single input (default). An optional second positional is the explicit
+		// output path; further positionals are the legacy level/threads fallback.
+		std::wstring inPath = pos[0];
+		std::wstring outPath;
+		bool autoOut = (pos.size() == 1);
+		if (!autoOut)
+		{
+			outPath = pos[1];
+			if (!levelSet && pos.size() > 2)
+				level = _wtoi(pos[2].c_str());
+			if (!nthSet && pos.size() > 3)
+				nth = _wtoi(pos[3].c_str());
+		}
+		rc = convert_one(inPath, outPath, level, nth, opts, autoOut, /*promptOverwrite=*/autoOut);
+		if (rc == 0 && deleteSource)
+		{
+			status::warn("Deleting source: " + wide_to_utf8(inPath));
+			std::error_code dec;
+			if (fs::is_directory(inPath, dec))
+				fs::remove_all(inPath, dec);
+			else
+				fs::remove(inPath, dec);
+			if (dec)
+				status::warn("Could not delete source: " + dec.message());
+		}
+	}
 	pauseIfOwnConsole();
 	return rc;
 }
