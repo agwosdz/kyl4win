@@ -860,7 +860,7 @@ private:
 		m_screen.exit();
 		int nth = (m_threads <= 0) ? hw : m_threads;
 		m_results.clear();
-		int okCount = 0;
+		int okCount = 0, inspectCount = 0;
 		for (const auto& sel : m_selected)
 		{
 			status::phase("Converting: " + w2u(sel));
@@ -868,9 +868,18 @@ private:
 			m_results.emplace_back(w2u(sel), rc);
 			if (rc == 0)
 				okCount++;
+			else if (rc == 4)
+				inspectCount++; // inspected but nothing to pack (e.g. metadata-only .pkg)
 		}
-		m_lastRc = (okCount == (int)m_selected.size()) ? 0 : 1;
-		m_lastMsg = std::to_string(okCount) + " of " + std::to_string(m_selected.size()) + " converted successfully.";
+		m_lastRc = (okCount + inspectCount == (int)m_selected.size()) ? 0 : 1;
+		if (inspectCount > 0 && okCount == 0)
+			m_lastMsg = std::to_string(inspectCount) + " of " + std::to_string(m_selected.size()) +
+			            " inspected — nothing to pack (metadata-only packages carry no game content).";
+		else if (inspectCount > 0)
+			m_lastMsg = std::to_string(okCount) + " converted, " + std::to_string(inspectCount) +
+			            " inspected with nothing to pack (of " + std::to_string(m_selected.size()) + ").";
+		else
+			m_lastMsg = std::to_string(okCount) + " of " + std::to_string(m_selected.size()) + " converted successfully.";
 		m_pendingConvert = false;
 		m_screen.enter();
 		m_mode = Mode::Results;
@@ -932,11 +941,16 @@ private:
 			lines.push_back(" " + std::string(status::c_green()) + "OK" + status::c_reset() + "  " + m_lastMsg);
 		else
 			lines.push_back(" " + std::string(status::c_red()) + "FAIL" + status::c_reset() + "  " + m_lastMsg);
-		// Per-item results (batch): one line each, OK/FAIL + the input name.
+		// Per-item results (batch): one line each, OK/INSPECTED/FAIL + the input name.
 		for (const auto& [name, rc] : m_results)
 		{
-			std::string mark = (rc == 0) ? line_of(status::c_green(), "OK", status::c_reset())
-			                             : line_of(status::c_red(), "FAIL", status::c_reset());
+			std::string mark;
+			if (rc == 0)
+				mark = line_of(status::c_green(), "OK", status::c_reset());
+			else if (rc == 4)
+				mark = line_of(status::c_yellow(), "INSPECTED", status::c_reset());
+			else
+				mark = line_of(status::c_red(), "FAIL", status::c_reset());
 			lines.push_back(line_of("   ", mark, "  ", name));
 		}
 		lines.push_back(" " + std::string(status::c_dim()) + "Output archive: <input name>.lz4.zar" + status::c_reset());

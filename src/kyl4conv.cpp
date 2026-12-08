@@ -2259,7 +2259,9 @@ static int inspect_pkg(const std::wstring& inPath)
 	{
 		status::warn("Package carries no extractable game content (metadata only).");
 		status::warn("Nothing to pack; use a .ffpkg / .ffpfsc / .exfat image or a game folder instead.");
-		return 0;
+		// Distinct from success: the package was inspected but nothing was converted.
+		// The TUI reports this as "inspected, nothing to pack" rather than "converted".
+		return 4;
 	}
 
 	status::fail(".pkg game-content extraction is not implemented yet: the outer PFS is XTS-"
