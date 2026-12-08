@@ -2675,10 +2675,13 @@ static int inspect_pkg(const std::wstring& inPath)
 		return 4;
 	}
 
-	status::fail(".pkg game-content extraction is not implemented yet: the outer PFS is XTS-"
-	              "encrypted (debug key ladder pending validation) and the inner image may be "
-	              "Oodle Kraken compressed (GPL-3.0 decoder not vendored).");
-	status::fail("Convert the package contents with Packwright first, or use an already-extracted "
+	// CNT metadata claims game content, but the outer PFS carries no inner image
+	// (pfs_image.dat / naps_pkg_layout.dat) to convert. This packaging shape is not
+	// supported by the direct converter.
+	status::fail("Package metadata lists game content, but no inner game image was found in the "
+	              "outer PFS (pfs_image.dat / naps_pkg_layout.dat). This package shape is not "
+	              "supported by the direct converter.");
+	status::fail("Extract the package contents with Packwright first, or use an already-extracted "
 	              "dump folder / image.");
 	return 1;
 }

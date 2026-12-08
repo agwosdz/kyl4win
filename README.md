@@ -13,7 +13,7 @@ Il formato dell'input viene rilevato automaticamente (cartella vs file, firma de
 | Immagine `.exfat` | identificatore `"EXFAT   "` a offset 3 | Filesystem exFAT: ogni file viene letto a blocchi dalla chain di cluster dell'immagine e streammato direttamente nel pipeline KYL4. |
 | Immagine `.ffpfsc` | magic PFS `20130315` a offset 8 | Immagine PFS non firmata il cui payload è un container PFSC (compressione zlib per blocchi da 64 KiB, decodificato on-demand via miniz). Il filesystem interno **deve essere exFAT** (altri payload interni non sono ancora supportati). |
 | Immagine `.ffpkg` | magic superblock UFS2 `0x19540119` | Filesystem UFS2 (Fast File System) con dump di gioco; i file sono letti through l'albero di puntatori FFS on-demand. |
-| `.pkg` (debug package PS5) | magic FIH/LIH a offset 0 | **Ispezione di struttura/metadati** (vedi sotto): report di container, content-id ed entry; l'estrazione del contenuto non è collegata alla CLI. |
+| `.pkg` (debug package PS5) | magic FIH/LIH a offset 0 | **Conversione diretta** (vedi sotto): PFS esterna → immagine interna NAPS+Kraken → file di gioco through il pipeline KYL4. I package metadata-only vengono ispezionati, non convertiti. |
 
 Tutti i formati immagine e cartella vengono streammati direttamente verso il `.lz4.zar` finale: **nessun file temporaneo**, nessuna estrazione intermedia (blocchi compressi/decompressi on-demand, batches da 128 MiB prefetchati da un thread reader dedicato).
 
@@ -61,17 +61,22 @@ L'app non si attiva se stdout non è una console reale (output redirectato/pipin
   - Input e output non possono coincidere.
 - **Sicurezza:** ogni conversione da `.zar` verifica l'hash di integrità SHA-256 dell'archivio di input prima di convertirlo (rileva file corrotti). Ogni blocco LZ4-HC compresso viene decompresso e confrontato byte-per-byte prima della scrittura (disattivabile con `--no-verify`). In caso di errore il file di output incompleto viene chiuso ed eliminato.
 
-### `.pkg` (debug package PS5) — ispezione e limitazioni
+### `.pkg` (debug package PS5) — conversione diretta
 
-`kyl4conv.exe` rileva i `.pkg` debug (magic FIH/LIH a offset 0) ed esegue un'**ispezione di struttura/metadati**: tipo di container, content-id, numero di entry metadata (e quante cifrate) e se il package porta contenuto di gioco estraibile. Il reader è in `src/pkg.h`; la crittografia XTS dell'immagine PFS esterna è in `src/pkg_crypto.h` (SHA3-256/HMAC-SHA256/AES-XTS via CNG di Windows).
+`kyl4conv.exe` rileva i `.pkg` debug (magic FIH/LIH a offset 0) e, quando il package porta un'immagine interna di gioco, la **converte direttamente** in `.lz4.zar`: apre la PFS esterna, ricostruisce l'immagine interna logica (layout NAPS + decompressione Oodle Kraken) e passa i file di gioco through il pipeline LZ4-HC/KYL4 esistente, senza file temporanei.
 
-L'**estrazione del contenuto del gioco non è ancora collegata alla CLI**:
+Il percorso di conversione:
 
-- l'immagine PFS esterna è cifrata AES-XTS; la key ladder EKPFS (content-id + passcode debug di 32 zeri) è implementata ma la path completa di decrittazione/packing non è validata end-to-end (il package di test Ghost.of.Yotei è *metadata-only*, senza immagine interna di gioco);
-- l'immagine interna può essere PFSC (zlib, già supportato) o compressa Oodle Kraken (decoder GPL-3.0 non incluso);
-- i `.pkg` **retail** (signed byte `0x80`) sono fuori scope: il loro contenuto è cifrato con una chiave provisionata della console, non disponibile.
+1. **PFS esterna** (`src/pfs.h`) — walk ricorsivo superblock → tabella dinode → dirent; i file si leggono through le block list (direct + indirect, fino a 3 livelli). L'immagine esterna dei debug package usata da questo tool è in plaintext (seed `PPRPLAIN-NOAUTH!`).
+2. **Immagine interna** (`src/pkg_inner.h`) — il file `naps_pkg_layout.dat` descrive come `pfs_image.dat` (una serie di span raw / compressi Kraken / deduplicati) si espande nell'immagine logica. `InnerMount` ricostruisce l'immagine *lazily*: tiene la tabella degli span e decomprime solo quelli letti (cache piccola), quindi un'immagine da centinaia di GB costa pochi MB di RAM.
+3. **Filesystem interno** (`src/pfs.h`, `InnerReader`) — PFS semplificato (inode 0xA8, offset logico diretto per i file); il walker(enumera i file sotto `uroot`) alimenta lo stesso `TreeBuilder`/pipeline degli altri formati.
+4. **Decompressione Kraken** (`src/kraken.h`) — decoder header-only C++20 dei chunk Kraken (newLZ/Oodle): tipi raw + Huffman. **Componente GPL-3.0** —vedi `third_party/Kraken-NOTICE.md`.
 
-Per i dump di gioco usare `.ffpkg` (UFS2), `.ffpfsc`, `.exfat` o una cartella già estratta; in alternativa estrarre il contenuto del `.pkg` con Packwright e convertire il risultato.
+I `.pkg` **senza** immagine interna (metadata-only, es. Ghost.of.Yotei) vengono ispezionati (tipo di container, content-id, entry metadata) e riportati come "nothing to pack" (exit code 4), non convertiti. I `.pkg` **retail** (signed byte `0x80`) sono fuori scope: il loro contenuto è cifrato con una chiave provisionata della console, non disponibile.
+
+**Limitazione attuale:** solo la PFS esterna in **plaintext** è cablata. La path XTS (immagine esterna cifrata AES-XTS, key ladder EKPFS in `src/pkg_crypto.h`) è implementata e testata a livello di primitive (12/12) ma non ancora collegata alla conversione — i debug package conseed `PPRPLAIN-NOAUTH!` funzionano oggi; quelli XTS-encrypted no (ancora).
+
+Per i dump di gioco usare anche `.ffpkg` (UFS2), `.ffpfsc`, `.exfat` o una cartella già estratta.
 
 ## Verifica archivi (`kyl4-ztest.exe`)
 
@@ -93,7 +98,7 @@ Tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici), comp
 
 ## Architettura
 
-- **Reader nativi C++** per ciascun formato, header-only e senza dipendenze: `exfat.h` (exFAT: FAT chain, entry set 0x85/0xC0/0xC1), `ffpfsc.h` (PFS + PFSC zlib), `ufs2.h` (UFS2/FFPKG, albero di puntatori FFS), `pkg.h` (struttura `.pkg`: FIH/CNT, ispezione CLI). Ognuno è random-access e progettuale a feed del pipeline blocco-per-blocco, senza scompattare l'intera immagine.
+- **Reader nativi C++** per ciascun formato, header-only e senza dipendenze: `exfat.h` (exFAT: FAT chain, entry set 0x85/0xC0/0xC1), `ffpfsc.h` (PFS + PFSC zlib), `ufs2.h` (UFS2/FFPKG, albero di puntatori FFS), `pkg.h` (struttura `.pkg`: FIH/CNT), `pfs.h` (PFS esterna + `InnerReader` interno), `pkg_inner.h` (layout NAPS + `InnerMount` lazy), `kraken.h` (decoder Kraken/newLZ, **GPL-3.0**). Ognuno è random-access e progettuale a feed del pipeline blocco-per-blocco, senza scompattare l'intera immagine.
 - **Pipeline streaming LZ4-HC/KYL4**: i byte dei file vengono streammati in batches da 2048 blocchi da 64 KiB (128 MiB) attraverso un `BatchReader` con anello a 2 slot (prefetch asincro), compressi con LZ4-HC su thread multipli (`lz4_compress_blocks`), opzionalmente round-trip verificati, e scritti come ZArchive KYL4 (`WinOutWriter`: offset records, name table, file tree BFS, footer con hash SHA-256 d'integrità).
 - **Dipendenze vendored** (`third_party/`): zstd, lz4/lz4hc, miniz (sottoinsieme DEFLATE zlib per i blocchi PFSC), zarchive (reader/writer KYL4 + SHA-256).
 - **Status/progress** (`status.h` + `tui.h`): righe di fase colorate e barra di avanzamento live (throughput + ETA) quando l'output è una console reale; fallback a righe plain quando redirectata. `--tui` con un input attiva una dashboard a schermo intero (buffer alternativo VT) che replica gli aggiornamenti per batch.
@@ -109,3 +114,9 @@ Avvia `build.bat` dalla root del progetto: richiede **CMake** e **Ninja** sul `P
 3. **MinGW-w64** già installato nel sistema (sul `PATH`).
 
 Entrambe le toolchain producono eseguibili che funzionano; con MinGW i binari sono linkati staticamente (`-static -static-libgcc -static-libstdc++`) e non richiedono DLL esterno.
+
+## Licenze e attribuzioni
+
+- **Decoder Kraken** (`src/kraken.h`): port C++20 del decoder Kraken (newLZ/Oodle) del progetto Packwright / LibProsperoPkg (SvenGDK), distribuito sotto **GPL-3.0-or-later**.vedi `third_party/Kraken-NOTICE.md` per l'attribuzione completa. La componente Kraken del progetto eredita la licenza GPL-3.0.
+- **Dipendenze vendored** (`third_party/`): zstd (BSD), lz4 (BSD/GPL-2 dual), miniz (public domain / Unlicense), zarchive (vedi il proprio NOTICE). Ognuna mantiene la propria licenza.
+- **Reader/pipeline originali** (`src/*.h`, `src/kyl4conv.cpp`): parte del progetto kyl4conv-win.
