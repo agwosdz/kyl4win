@@ -128,6 +128,42 @@ public:
 
 	bool active() const { return m_in; }
 
+	// Force the console window to repaint after a frame has been written.
+	//
+	// Legacy conhost (the window you get from double-clicking or drag-and-drop,
+	// as opposed to Windows Terminal) does not always repaint after virtual-
+	// terminal writes: the screen BUFFER is updated, but the WINDOW keeps showing
+	// the old (blank/black) content until some event — typically a keypress —
+	// forces a refresh. That is exactly the "black screen that only lights up
+	// when I press a key" symptom.
+	//
+	// The reliable nudge is ScrollConsoleScreenBuffer with a zero displacement:
+	// it forces conhost to re-render the whole scrolled region (the entire
+	// visible screen when the source/destination rectangles are identical), which
+	// repaints the window without changing any content. A plain attribute toggle
+	// only marks one cell dirty and is not enough.
+	void repaint()
+	{
+		if (!m_in)
+			return;
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (!GetConsoleScreenBufferInfo(h, &info))
+			return;
+
+		// Scroll the visible window onto itself (zero displacement). This is a
+		// no-op for content but forces a full repaint of the window.
+		SMALL_RECT scrollRect = info.srWindow;
+		COORD bufferCoord = {0, 0};
+		COORD destinationOrigin = {info.srWindow.Left, info.srWindow.Top};
+		CHAR_INFO fill;
+		fill.Char.AsciiChar = ' ';
+		fill.Attributes = info.wAttributes;
+		::ScrollConsoleScreenBufferW(h, &scrollRect, nullptr, destinationOrigin, &fill);
+	}
+
 	int width() const
 	{
 		CONSOLE_SCREEN_BUFFER_INFO info;
@@ -198,6 +234,9 @@ public:
 
 		fwrite(frame.data(), 1, frame.size(), stdout);
 		fflush(stdout);
+		// Nudge legacy conhost to repaint the window (it otherwise waits for an
+		// input event — the "black until keypress" symptom).
+		repaint();
 	}
 
 private:
