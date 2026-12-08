@@ -1,36 +1,89 @@
 # kyl4conv-win
 
-Porting nativo per Windows di `kyl4conv` (da [MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native), PR #9 / branch `bc250`) per creare e verificare archivi **KYL4** (`.lz4.zar`, formato ZArchive con blocchi LZ4-HC) direttamente su Windows senza WSL o dipendenze DLL esterne.
+Porting nativo per Windows di `kyl4conv` (da [MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native), PR #9 / branch `bc250`) per creare e verificare archivi **KYL4** (`.lz4.zar`, formato ZArchive con blocchi LZ4-HC) direttamente su Windows: senza WSL, senza dipendenze DLL esterne.
 
-## Eseguibili compilati (`build\`)
-- `kyl4conv.exe` — crea archivi KYL4 `.lz4.zar`:
-  - **Drag & drop:** trascina direttamente una cartella di gioco o un `.zar` sopra `kyl4conv.exe` (creerà `<nome>.lz4.zar` nella stessa cartella e manterrà la finestra aperta alla fine).
-  - **Da un `.zar` esistente (zstd → KYL4):**
-    ```cmd
-    kyl4conv.exe GIOCO.zar GIOCO.lz4.zar [hc_level=6] [threads=auto] [--no-verify]
-    ```
-  - **Direttamente da una cartella di gioco (cartella → KYL4 in un solo passaggio):**
-    ```cmd
-    kyl4conv.exe C:\Games\GIOCO C:\Games\GIOCO.lz4.zar [hc_level=6] [threads=auto] [--no-verify]
-    ```
-  - **Opzioni:**
-    - `hc_level=N` — livello compressione LZ4-HC (2..12, default 6; più alto = rapporto migliore, più lento).
-    - `threads=N|auto` — thread di compressione (default: tutti i thread hardware della CPU; `auto` equivale al default).
-    - `--no-verify` — salta la verifica di integrità SHA-256 dell'input e i round-trip di verifica per blocco (più veloce, meno sicuro).
-    - `--help`, `-h`, `/?` — mostra l'uso.
-  - **Sicurezza:** ogni conversione verifica l'hash di integrità SHA-256 dell'archivio `.zar` di input prima di convertirlo (rileva file corrotti). Ogni blocco LZ4-HC viene decompresso e confrontato byte-per-byte prima della scrittura (disattivabile con `--no-verify`). In caso di errore il file di output incompleto viene eliminato.
-- `kyl4-ztest.exe` — verifica l'integrità leggendo l'archivio tramite `ZArchiveReader` patchato KYL4:
-  ```cmd
-  kyl4-ztest.exe GIOCO.zar GIOCO.lz4.zar
-  kyl4-ztest.exe --verify-dir C:\Games\GIOCO C:\Games\GIOCO.lz4.zar
-  ```
-  Entrambi gli archivi vengono verificati tramite hash SHA-256 del footer prima del confronto.
-- `zarchive.exe` — tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici).
+## Formati di input supportati (`kyl4conv.exe`)
+
+Il formato dell'input viene rilevato automaticamente (cartella vs file, firma del filesystem per le immagini):
+
+| Input | Rilevamento | Descrizione |
+|---|---|---|
+| Cartella di gioco | è una directory | Dump di una cartella → KYL4 in un solo passaggio multi-thread. I symlink vengono ignorati; le voci non accessibili vengono saltate con un avviso. |
+| `.zar` (ZArchive zstd) | footer `ZAR1`, versione 1 | Conversione zstd → KYL4. Le sezioni di metadati (nomi, albero dei file, directory/meta) vengono copiate invariate. Un `.zar` già KYL4 viene rifiutato. |
+| Immagine `.exfat` | identificatore `"EXFAT   "` a offset 3 | Filesystem exFAT: ogni file viene letto a blocchi dalla chain di cluster dell'immagine e streammato direttamente nel pipeline KYL4. |
+| Immagine `.ffpfsc` | magic PFS `20130315` a offset 8 | Immagine PFS non firmata il cui payload è un container PFSC (compressione zlib per blocchi da 64 KiB, decodificato on-demand via miniz). Il filesystem interno **deve essere exFAT** (altri payload interni non sono ancora supportati). |
+| Immagine `.ffpkg` | magic superblock UFS2 `0x19540119` | Filesystem UFS2 (Fast File System) con dump di gioco; i file sono letti through l'albero di puntatori FFS on-demand. |
+| `.pkg` (debug package PS5) | magic FIH/LIH a offset 0 | **Ispezione di struttura/metadati** (vedi sotto): report di container, content-id ed entry; l'estrazione del contenuto non è collegata alla CLI. |
+
+Tutti i formati immagine e cartella vengono streammati direttamente verso il `.lz4.zar` finale: **nessun file temporaneo**, nessuna estrazione intermedia (blocchi compressi/decompressi on-demand, batches da 128 MiB prefetchati da un thread reader dedicato).
+
+## Uso
+
+```
+kyl4conv.exe <in.zar | in.exfat | in.ffpfsc | in.ffpkg | .pkg | cartella> [out.lz4.zar] [hc_level=N] [threads=N|auto] [--no-verify] [--tui]
+```
+
+- **Drag & drop:** trascina direttamente una cartella di gioco, un `.zar`, un'immagine `.exfat`/`.ffpfsc`/`.ffpkg` sopra `kyl4conv.exe` (aprirà una console e manterrà la finestra aperta alla fine con "Press Enter to exit").
+- **Opzioni** (riconosciute in qualsiasi posizione nella riga di comando):
+
+| Opzione | Descrizione |
+|---|---|
+| `hc_level=N` | Livello compressione LZ4-HC (`2..12`, default `6`; più alto = rapporto migliore, più lento). Fuori range = errore. |
+| `threads=N\|auto` | Thread di compressione (default: tutti i thread hardware della CPU; `auto`/`default` equivale al default). |
+| `--no-verify` | Salta la verifica di integrità SHA-256 dell'input e i round-trip di verifica per blocco (più veloce, meno sicuro). |
+| `--tui` | Dashboard a schermo intero (buffer alternativo, resize-safe) invece della barra a riga singola; inattiva se l'output non è una console (piping/redirect invariati). |
+| `--help`, `-h`, `/?` | Mostra l'uso. |
+
+- **Nome dell'output** (quando `[out.lz4.zar]` è omesso): il percorso risolto è sempre stampato prima dell'avvio della conversione (`Output: ...`).
+  - Input file → nome del file di input con l'estensione sostituita da `.lz4.zar` (`.zar`, `.exfat`, `.ffpfsc`, `.ffpkg` rimossi; `.lz4.zar` esiste già = invariato). Se il file esiste già viene chiesto conferma di overwrite.
+  - Input cartella → `<nome cartella>.lz4.zar` accanto alla cartella (per la root di un'unità: `archive.lz4.zar` in quella root).
+  - Input e output non possono coincidere.
+- **Sicurezza:** ogni conversione da `.zar` verifica l'hash di integrità SHA-256 dell'archivio di input prima di convertirlo (rileva file corrotti). Ogni blocco LZ4-HC compresso viene decompresso e confrontato byte-per-byte prima della scrittura (disattivabile con `--no-verify`). In caso di errore il file di output incompleto viene chiuso ed eliminato.
+
+### `.pkg` (debug package PS5) — ispezione e limitazioni
+
+`kyl4conv.exe` rileva i `.pkg` debug (magic FIH/LIH a offset 0) ed esegue un'**ispezione di struttura/metadati**: tipo di container, content-id, numero di entry metadata (e quante cifrate) e se il package porta contenuto di gioco estraibile. Il reader è in `src/pkg.h`; la crittografia XTS dell'immagine PFS esterna è in `src/pkg_crypto.h` (SHA3-256/HMAC-SHA256/AES-XTS via CNG di Windows).
+
+L'**estrazione del contenuto del gioco non è ancora collegata alla CLI**:
+
+- l'immagine PFS esterna è cifrata AES-XTS; la key ladder EKPFS (content-id + passcode debug di 32 zeri) è implementata ma la path completa di decrittazione/packing non è validata end-to-end (il package di test Ghost.of.Yotei è *metadata-only*, senza immagine interna di gioco);
+- l'immagine interna può essere PFSC (zlib, già supportato) o compressa Oodle Kraken (decoder GPL-3.0 non incluso);
+- i `.pkg` **retail** (signed byte `0x80`) sono fuori scope: il loro contenuto è cifrato con una chiave provisionata della console, non disponibile.
+
+Per i dump di gioco usare `.ffpkg` (UFS2), `.ffpfsc`, `.exfat` o una cartella già estratta; in alternativa estrarre il contenuto del `.pkg` con Packwright e convertire il risultato.
+
+## Verifica archivi (`kyl4-ztest.exe`)
+
+Legge gli archivi tramite `ZArchiveReader` patchato KYL4. Entrambi gli archivi vengono verificati tramite l'hash SHA-256 del footer prima del confronto; i file vengono confrontati per dimensione + hash FNV-1a:
+
+```cmd
+:: confronto tra due archivi (tutti i file, o solo quelli elencati)
+kyl4-ztest.exe ARCH1.zar ARCH2.lz4.zar [file1 file2 ...]
+
+:: verifica di ogni file su disco contro l'archivio
+kyl4-ztest.exe --verify-dir C:\Games\GIOCO C:\Games\GIOCO.lz4.zar
+```
+
+`--verify-dir` segnala per ogni file l'esito (OK / MISMATCH con motivo: `missing-or-unreadable-in-archive`, `size-mismatch`, `hash-mismatch`) e controlla anche il conteggio dei file; termina con `ALL <n> FILES OK` se tutto torna.
+
+## `zarchive.exe`
+
+Tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici), compilato dal sorgente vendored in `third_party/zarchive`.
+
+## Architettura
+
+- **Reader nativi C++** per ciascun formato, header-only e senza dipendenze: `exfat.h` (exFAT: FAT chain, entry set 0x85/0xC0/0xC1), `ffpfsc.h` (PFS + PFSC zlib), `ufs2.h` (UFS2/FFPKG, albero di puntatori FFS), `pkg.h` (struttura `.pkg`: FIH/CNT, ispezione CLI). Ognuno è random-access e progettuale a feed del pipeline blocco-per-blocco, senza scompattare l'intera immagine.
+- **Pipeline streaming LZ4-HC/KYL4**: i byte dei file vengono streammati in batches da 2048 blocchi da 64 KiB (128 MiB) attraverso un `BatchReader` con anello a 2 slot (prefetch asincro), compressi con LZ4-HC su thread multipli (`lz4_compress_blocks`), opzionalmente round-trip verificati, e scritti come ZArchive KYL4 (`WinOutWriter`: offset records, name table, file tree BFS, footer con hash SHA-256 d'integrità).
+- **Dipendenze vendored** (`third_party/`): zstd, lz4/lz4hc, miniz (sottoinsieme DEFLATE zlib per i blocchi PFSC), zarchive (reader/writer KYL4 + SHA-256).
+- **Status/progress** (`status.h` + `tui.h`): righe di fase colorate e barra di avanzamento live (throughput + ETA) quando l'output è una console reale; fallback a righe plain quando redirectata. `--tui` attivla una dashboard a schermo intero (buffer alternativo VT) che replica gli aggiornamenti per batch.
+- **Crittografia `.pkg`** (`pkg_crypto.h`): primitive CNG di Windows (SHA3-256, HMAC-SHA256, AES-128) e la key ladder EKPFS/XTS per l'immagine PFS esterna dei debug package; testata con vettori NIST/RFC/FIPS in `tests/pkg_crypto_test.cpp`.
 
 ## Ricompilazione
-Avvia `build.bat`. Richiede CMake e Ninja sul `PATH`. La toolchain C/C++ viene selezionata in questo ordine:
+
+Avvia `build.bat` dalla root del progetto: richiede **CMake** e **Ninja** sul `PATH` e produce `build\kyl4conv.exe`, `build\kyl4-ztest.exe`, `build\zarchive.exe`. La toolchain C/C++ viene selezionata in questo ordine:
+
 1. **MinGW-w64 portatile** in `.toolchain\mingw64` (se presente).
-2. **MSVC** via Visual Studio o Build Tools, individuato con `vswhere` (workload "Desktop development with C++").
+2. **MSVC** via Visual Studio o Build Tools, individuato con `vswhere` (componente VC Tools x86/x64; riutilizza l'ambiente VS se già presente).
 3. **MinGW-w64** già installato nel sistema (sul `PATH`).
 
 Entrambe le toolchain producono eseguibili che funzionano; con MinGW i binari sono linkati staticamente (`-static -static-libgcc -static-libstdc++`) e non richiedono DLL esterno.
