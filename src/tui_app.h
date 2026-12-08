@@ -793,8 +793,10 @@ private:
 				status::c_dim(), " · Enter review · Esc back", status::c_reset()));
 
 			m_screen.draw(lines);
+			tui_log("options: drawn, waiting for key");
 
 			KeyEvent k = read_key();
+			tui_log("options: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch));
 			if (k.key == Key::Up)   m_optFocus = (m_optFocus + 3) % 4;
 			else if (k.key == Key::Down) m_optFocus = (m_optFocus + 1) % 4;
 			else if (k.key == Key::Tab)  m_optFocus = (m_optFocus + 1) % 4;
@@ -821,11 +823,15 @@ private:
 			{
 				// Dedicated start key: kick off the conversion immediately, skipping
 				// the review screen. Enter still goes to review for a second look.
+				tui_log("options: S pressed -> pendingConvert, mode=Confirm");
 				m_pendingConvert = true;
 				m_mode = Mode::Confirm;
 			}
 			else if (k.key == Key::Enter)
+			{
+				tui_log("options: Enter pressed -> mode=Confirm");
 				m_mode = Mode::Confirm;
+			}
 			else if (k.key == Key::Escape)
 				m_mode = Mode::Browse;
 			else if (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q'))
@@ -870,7 +876,10 @@ private:
 		{
 			// Arrived via the dedicated S key on Options: start immediately, no review.
 			if (m_pendingConvert)
+			{
+				tui_log("confirm: pendingConvert set -> running conversion");
 				return run_conversion(convert);
+			}
 
 			int hw = (int)std::thread::hardware_concurrency();
 			if (hw <= 0) hw = 8;
@@ -891,8 +900,10 @@ private:
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(), "Enter convert · Esc back · q quit", status::c_reset()));
 			m_screen.draw(lines);
+			tui_log("confirm: drawn (review), waiting for key");
 
 			KeyEvent k = read_key();
+			tui_log("confirm: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch));
 			if (k.key == Key::Enter)
 				return run_conversion(convert);
 			if (k.key == Key::Escape)
