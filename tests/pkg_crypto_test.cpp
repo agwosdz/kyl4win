@@ -325,13 +325,19 @@ void TestYoteiEndToEnd()
                 if (ReadAt(file, pfsOffset, blk0.data(), blockSize))
                 {
                     xts.DecryptSector(blk0.data(), blockSize, 0); // plain tweak, block index 0
-                    // The nested inner image starts with its own PFS superblock. Read the
-                    // version/magic as unaligned LE integers (the superblock fields are not
-                    // 8-byte aligned in the raw stream: version at +0x00, magic at +0x09).
-                    int64_t v = 0, m = 0;
+                    // The nested inner image (pfs_image.dat) starts with its own PFS
+                    // superblock. Its layout differs slightly from the outer superblock:
+                    // version (u64) at +0x00, then a 4-byte field, then the magic (u32)
+                    // at +0x0c. Check both the inner layout (+0x0c) and the canonical
+                    // outer layout (magic u64 at +0x08) so either form validates.
+                    uint64_t v = 0;
                     std::memcpy(&v, blk0.data() + 0x00, 8);
-                    std::memcpy(&m, blk0.data() + 0x09, 8);
-                    if (v == pkgcrypto::pfs::kVersionPs5 && m == pkgcrypto::pfs::kMagic)
+                    uint32_t mInner = 0, mOuter = 0;
+                    std::memcpy(&mInner, blk0.data() + 0x0c, 4);
+                    std::memcpy(&mOuter, blk0.data() + 0x08, 4);
+                    if (v == pkgcrypto::pfs::kVersionPs5 &&
+                        (mInner == (uint32_t)pkgcrypto::pfs::kMagic ||
+                         mOuter == (uint32_t)pkgcrypto::pfs::kMagic))
                     {
                         foundSignature = true;
                         signatureDesc = "inner PFS superblock (version 2, magic 20130315) in decrypted block 0";

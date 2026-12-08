@@ -21,7 +21,10 @@
 //   tweakKey = encKey[0:16];  dataKey = encKey[16:32]
 //
 // The reader is expected to try BOTH newCrypt schemes ({0x2000000000000000, 0}) and
-// BOTH SHA-256/SHA-3 EKPFS candidates (see TryOuterPfsCandidates below).
+// BOTH SHA-256/SHA-3 EKPFS candidates: call DeriveEkpfs + DeriveXtsKeys for each of the
+// four combinations and validate the result (e.g. decrypt a known block and check for a
+// PFS superblock / filesystem signature). For PS5 finalized debug packages the winning
+// combination is SHA-3 EKPFS + newCrypt=true (verified against a real package).
 //
 // This header is header-only: include it in exactly one translation unit.
 
