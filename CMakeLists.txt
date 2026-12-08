@@ -54,16 +54,35 @@ endif()
 add_library(zarchive STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src/zarchivereader.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src/zarchivewriter.cpp"
-	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src/sha_256.c"
+	# SHA-256 with a runtime-detected SHA-NI fast path (src/sha_256_sha32*.c) replaces
+	# the vendored third_party/zarchive/src/sha_256.c. Same sha_256.h API and results;
+	# the SHA-NI transform is ~6x faster on x86/x64 CPUs with SHA Extensions, which
+	# matters for the .zar input-integrity verify on large archives.
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/sha_256_sha32.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/sha_256_sha32_ni.c"
 )
 target_include_directories(zarchive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/include")
 target_include_directories(zarchive PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib")
+# sha_256_sha32*.c include "sha_256.h" from the vendored zarchive source tree.
+target_include_directories(zarchive PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/src")
 target_link_libraries(zarchive PRIVATE libzstd_static kyty_lz4)
 target_compile_features(zarchive PRIVATE cxx_std_20)
 if(MSVC)
 	target_compile_options(zarchive PRIVATE /W0)
 else()
 	target_compile_options(zarchive PRIVATE -w)
+endif()
+
+# The SHA-NI transform needs the SHA/SSE4.1/SSSE3 instruction set enabled at compile
+# time. Only src/sha_256_sha32_ni.c gets these flags (the dispatcher in
+# sha_256_sha32.c stays portable and picks the path at runtime). On non-x86 the NI
+# file compiles to a no-op stub via its #if guard, so the flags are x86-only.
+if(MSVC)
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/sha_256_sha32_ni.c"
+		PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+else()
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/sha_256_sha32_ni.c"
+		PROPERTIES COMPILE_FLAGS "-msha -msse4.1 -mssse3")
 endif()
 
 find_package(Threads REQUIRED)
@@ -114,8 +133,12 @@ target_include_directories(kraken_oracle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DI
 add_executable(pkg_inner_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pkg_inner_test.cpp")
 target_include_directories(pkg_inner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_executable(sha_256_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/sha_256_test.cpp")
+target_include_directories(sha_256_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(sha_256_test PRIVATE zarchive)
+
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test pkg_inner_test)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test pkg_inner_test sha_256_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 endif()
