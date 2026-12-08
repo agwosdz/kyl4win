@@ -919,4 +919,170 @@ inline bool Reader::IsPlainSeed() const
 	return true;
 }
 
+// ---- the inner-PFS reader ---------------------------------------------------------
+//
+// The PS5 package's inner image is a SIMPLIFIED PFS: always 0xA8 inodes, every file carries a
+// direct LogicalOffset (no block list — the NAPS layout already placed the bytes), and the inode
+// table sits at superblockOffset + blockSize (no indirect-block skip). Port of Packwright's
+// InnerFileTree.cs / ProsperoPs5InnerImageReader.ReadFileTree.
+//
+// The reader walks an ImageSource (typically a pkg_inner::InnerMount over the decoded spans) and
+// exposes the file tree below uroot so the packer can enumerate and read game files.
+
+constexpr size_t kInnerInodeSize = 0xA8;
+
+// One inner-PFS inode: mode (dir bit), size, and the file's direct logical offset.
+struct InnerInode
+{
+	uint16_t mode = 0;
+	int64_t size = 0;
+	int64_t logicalOffset = 0;
+	bool isDir() const { return (mode & kInodeModeDir) != 0; }
+};
+
+// A regular file inside the inner image: its path, size, and logical offset in the mount.
+struct InnerFile
+{
+	std::string path;
+	uint64_t size = 0;
+	uint64_t logicalOffset = 0;
+};
+
+class InnerReader
+{
+public:
+	~InnerReader() = default;
+
+	// Open the inner PFS from a decoded mount. `superblockOffset` is where the inner superblock
+	// sits within the mount (pkg_inner::InnerMount::SuperblockOffset). Reads and validates the
+	// superblock, loads the inode table, and walks the tree from the super-root.
+	bool Open(ImageSource& mount, uint64_t superblockOffset, std::string* err);
+
+	// All regular files below uroot, in walk order. Empty directories are recorded separately so
+	// the tree builder can register them.
+	const std::vector<InnerFile>& files() const { return m_files; }
+	const std::vector<std::string>& directories() const { return m_directories; }
+
+	// Read n bytes from inner file `f` at logical offset `off` into `buf`.
+	bool ReadFile(const InnerFile& f, uint64_t off, void* buf, size_t n);
+
+	uint64_t superblockOffset() const { return m_superblockOffset; }
+
+private:
+	void Walk(uint32_t dirInode, const std::string& path, bool underUroot, std::vector<uint8_t>& seen, std::string* err);
+
+	ImageSource* m_mount = nullptr;
+	uint64_t m_superblockOffset = 0;
+	uint32_t m_blockSize = 0;
+	uint32_t m_perBlock = 0;
+	std::vector<InnerInode> m_inodes;
+	std::vector<InnerFile> m_files;
+	std::vector<std::string> m_directories;
+};
+
+inline bool InnerReader::Open(ImageSource& mount, uint64_t superblockOffset, std::string* err)
+{
+	m_mount = &mount;
+	m_superblockOffset = superblockOffset;
+
+	// Superblock: a minimal 0x40-byte header (version@0, magic@8, blockSize@0x20, dinodeCount@0x30).
+	// The inner image's superblock carries no seed / inode-block-signature region, so the fields are
+	// read directly rather than through Superblock::Parse (which expects the full 0x400 layout).
+	uint8_t sb[0x40] = {};
+	if (!mount.ReadAt(superblockOffset, sb, sizeof(sb)))
+	{ if (err) *err = "cannot read inner superblock"; return false; }
+	auto rd_i64 = [](const uint8_t* p) { int64_t v = 0; for (int k = 0; k < 8; k++) v |= (int64_t)(uint64_t)p[k] << (8 * k); return v; };
+	auto rd_u32 = [](const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); };
+	if (rd_i64(sb) != 2 || rd_i64(sb + 8) != 20130315)
+	{ if (err) *err = "inner image does not start with a PFS superblock"; return false; }
+	m_blockSize = rd_u32(sb + 0x20);
+	int64_t inodeCount = rd_i64(sb + 0x30);
+	if (m_blockSize == 0 || inodeCount <= 0 || inodeCount > 1000000)
+	{ if (err) *err = "inner image has an implausible superblock (block size or inode count)"; return false; }
+
+	// Inode records never straddle a block: each block holds blockSize / 0xA8 of them, then padding.
+	m_perBlock = m_blockSize / (uint32_t)kInnerInodeSize;
+	if (m_perBlock == 0)
+	{ if (err) *err = "inner block size too small for inode table"; return false; }
+	uint64_t tableBlocks = ((uint64_t)inodeCount + m_perBlock - 1) / m_perBlock;
+	std::vector<uint8_t> table((size_t)(tableBlocks * m_blockSize));
+	if (!mount.ReadAt(superblockOffset + m_blockSize, table.data(), table.size()))
+	{ if (err) *err = "cannot read inner inode table"; return false; }
+
+	m_inodes.resize((size_t)inodeCount);
+	for (int64_t i = 0; i < inodeCount; i++)
+	{
+		const uint8_t* e = table.data() + (size_t)(i / m_perBlock) * m_blockSize + (size_t)(i % m_perBlock) * kInnerInodeSize;
+		InnerInode ino;
+		ino.mode = (uint16_t)(e[0] | (e[1] << 8));
+		ino.size = 0;
+		for (int k = 0; k < 8; k++) ino.size |= (int64_t)(uint64_t)e[8 + k] << (8 * k);
+		ino.logicalOffset = 0;
+		for (int k = 0; k < 8; k++) ino.logicalOffset |= (int64_t)(uint64_t)e[0x60 + k] << (8 * k);
+		m_inodes[(size_t)i] = ino;
+	}
+
+	// Walk from inode 0 (the super-root); only content at or below uroot is real package content.
+	std::vector<uint8_t> seen((size_t)inodeCount, 0);
+	Walk(0, std::string(), false, seen, err);
+	return true;
+}
+
+inline void InnerReader::Walk(uint32_t dirInode, const std::string& path, bool underUroot,
+                              std::vector<uint8_t>& seen, std::string* err)
+{
+	if (dirInode >= m_inodes.size() || seen[dirInode])
+		return;
+	seen[dirInode] = 1;
+	const InnerInode& dir = m_inodes[dirInode];
+	if (!dir.isDir() || dir.size <= 0 || dir.size > 64 * 1024 * 1024)
+		return;
+
+	std::vector<uint8_t> listing((size_t)dir.size);
+	if (!m_mount->ReadAt((uint64_t)dir.logicalOffset, listing.data(), listing.size()))
+		return; // unreadable directory listing: skip
+
+	size_t pos = 0;
+	while (pos + 0x10 <= listing.size())
+	{
+		Dirent d;
+		int32_t entSize = ParseDirent(listing.data() + pos, listing.size() - pos, d);
+		if (entSize <= 0)
+			break;
+		pos += (size_t)entSize;
+
+		if (d.name.empty() || d.name == "." || d.name == ".." || d.inodeNumber >= m_inodes.size())
+			continue;
+
+		bool childUnderUroot = underUroot || d.name == "uroot";
+		std::string childPath;
+		if (path.empty())
+			childPath = (d.name == "uroot") ? std::string() : d.name;
+		else
+			childPath = path + "/" + d.name;
+
+		if (d.type == kDirentDirectory)
+		{
+			if (childUnderUroot && !childPath.empty())
+				m_directories.push_back(childPath);
+			Walk(d.inodeNumber, childPath, childUnderUroot, seen, err);
+		}
+		else if (d.type == kDirentFile && underUroot && !childPath.empty())
+		{
+			InnerFile f;
+			f.path = childPath;
+			f.size = (uint64_t)m_inodes[d.inodeNumber].size;
+			f.logicalOffset = (uint64_t)m_inodes[d.inodeNumber].logicalOffset;
+			m_files.push_back(std::move(f));
+		}
+	}
+}
+
+inline bool InnerReader::ReadFile(const InnerFile& f, uint64_t off, void* buf, size_t n)
+{
+	if (off + n > f.size)
+		return false;
+	return m_mount->ReadAt(f.logicalOffset + off, buf, n);
+}
+
 } // namespace pfs

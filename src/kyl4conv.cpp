@@ -29,6 +29,8 @@
 #include "ffpfsc.h"
 #include "ufs2.h"
 #include "pkg.h"
+#include "pfs.h"
+#include "pkg_inner.h"
 #include <lz4.h>
 #include <lz4hc.h>
 #include <zstd.h>
@@ -2221,13 +2223,418 @@ static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, i
 	return 0;
 }
 
+// --- PS5 .pkg -> KYL4 .lz4.zar packer -----------------------------------------
+//
+// Opens a debug .pkg, walks its outer PFS to find pfs_image.dat + naps_pkg_layout.dat, reconstructs
+// the logical inner PFS image lazily (NAPS layout + Kraken decode via pkg_inner.h), enumerates the
+// game files through the simplified inner-PFS walker (pfs::InnerReader), and streams them through
+// the same LZ4-HC/KYL4 pipeline as the other image packers. No temp files: spans are decoded on
+// demand with a small cache, so a multi-hundred-GB image costs only a few MB resident.
+//
+// The outer PFS must be plaintext (the "PPRPLAIN-NOAUTH!" seed); encrypted outer images are a
+// separate path (phase 2, XtsImageSource). Retail packages are refused (console-provisioned key).
+
+// Enumerate the inner PFS file tree into the KYL4 tree builder + a flat file list.
+static bool enumerate_pkg(pfs::InnerReader& reader, TreeBuilder& tb,
+                          std::vector<pfs::InnerFile>& files, std::string* err)
+{
+	// Directories first (so add_dir registers parents before add_file references them), then files.
+	// InnerReader already walked in order and recorded directories before the files beneath them,
+	// but add_file requires the parent directory to exist, so register every directory up front.
+	for (const std::string& d : reader.directories())
+	{
+		if (!tb.add_dir(d))
+		{
+			if (err) *err = "failed to register directory: " + d;
+			return false;
+		}
+	}
+	for (const pfs::InnerFile& f : reader.files())
+	{
+		if (!tb.add_file(f.path, fs::path(), f.size))
+		{
+			if (err) *err = "failed to register file: " + f.path;
+			return false;
+		}
+		files.push_back(f);
+	}
+	return true;
+}
+
+static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, int level, int nth,
+                    const ConvertOptions& opts)
+{
+	pkg::Reader pkgReader;
+	std::string err;
+	status::phase("Opening PS5 package...");
+	if (!pkgReader.Open(inPathW, &err))
+	{
+		status::fail("Cannot read package: " + err);
+		return 1;
+	}
+	if (pkgReader.fih().isRetail())
+	{
+		status::fail("Retail packages cannot be converted (console-provisioned key).");
+		return 1;
+	}
+
+	// Open the outer PFS (plaintext for the packages this tool targets). The package file is
+	// re-opened for positional reads by the outer PFS image source.
+	HANDLE pkgFile = ::CreateFileW(inPathW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+	                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (pkgFile == INVALID_HANDLE_VALUE)
+	{
+		status::fail("Cannot open package file for PFS reads");
+		return 1;
+	}
+	pfs::FileImageSource outerSource(pkgFile);
+	pfs::Reader outer;
+	if (!outer.OpenSource(outerSource, pkgReader.fih().pfsOffset, pkgReader.fih().superblockOffset,
+	                      true, &err))
+	{
+		status::fail("Cannot open outer PFS: " + err);
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+
+	pfs::Node napsNode, imageNode;
+	if (!outer.GetFile("naps_pkg_layout.dat", &napsNode) || !outer.GetFile("pfs_image.dat", &imageNode))
+	{
+		status::fail("Package has no inner game image (naps_pkg_layout.dat / pfs_image.dat missing) — metadata only.");
+		::CloseHandle(pkgFile);
+		return 4;
+	}
+
+	// Read the layout file (small) and parse it.
+	std::vector<uint8_t> naps((size_t)napsNode.size);
+	if (!outer.ReadFile(napsNode, 0, naps.data(), naps.size()))
+	{
+		status::fail("Cannot read naps_pkg_layout.dat");
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+	pkg_inner::Layout layout;
+	if (!layout.Parse(naps.data(), naps.size(), &err))
+	{
+		status::fail("NAPS layout parse failed: " + err);
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "Inner image: %s logical, %s stored, %d files",
+		         status::fmt_gb((double)layout.uncompressedSize()).c_str(),
+		         status::fmt_gb((double)imageNode.size).c_str(), layout.numFiles());
+		status::phase(info);
+	}
+
+	// Build the inner mount over pfs_image.dat (read through the outer PFS).
+	struct OuterFileSource : pfs::ImageSource {
+		pfs::Reader* reader;
+		pfs::Node node;
+		OuterFileSource(pfs::Reader* r, const pfs::Node& n) : reader(r), node(n) {}
+		bool ReadAt(uint64_t off, void* buf, size_t n) override {
+			return reader->ReadFile(node, off, buf, n);
+		}
+	} imageSrc(&outer, imageNode);
+
+	pkg_inner::InnerMount mount;
+	if (!mount.Open(imageSrc, layout, &err))
+	{
+		status::fail("Inner mount reconstruction failed: " + err);
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+	status::phase("Reconstructed inner image; locating filesystem...");
+
+	// Walk the inner PFS file tree.
+	pfs::InnerReader inner;
+	if (!inner.Open(mount, mount.SuperblockOffset(), &err))
+	{
+		status::fail("Inner PFS walk failed: " + err);
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+
+	// Enumerate into the tree builder + flat file list.
+	TreeBuilder tb;
+	std::vector<pfs::InnerFile> files;
+	status::phase("Scanning inner filesystem...");
+	if (!enumerate_pkg(inner, tb, files, &err))
+	{
+		status::fail("Inner scan failed: " + err);
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+
+	uint64_t totalBytes = tb.totalBytes;
+	uint64_t nblk = totalBytes == 0 ? 1 : (totalBytes + BS - 1) / BS;
+	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
+
+	{
+		char info[256];
+		snprintf(info, sizeof(info), "%s: %zu files, %s raw, %llu blocks, LZ4-HC level %d, %d threads",
+		         wide_to_utf8(inPathW).c_str(), files.size(),
+		         status::fmt_gb((double)totalBytes).c_str(), (unsigned long long)nblk, level, nth);
+		status::phase(info);
+	}
+
+	WinOutWriter out;
+	if (!out.open(outPath))
+	{
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+
+	// Stream state: reads file bytes sequentially from the inner PFS.
+	struct PkgStream
+	{
+		const std::vector<pfs::InnerFile>& files;
+		pfs::InnerReader& reader;
+		size_t fileIdx = 0;
+		uint64_t bytesReadInFile = 0;
+		uint64_t bytesReadTotal = 0;
+
+		bool read_into(uint8_t* dst, size_t want)
+		{
+			size_t filled = 0;
+			while (filled < want)
+			{
+				if (fileIdx >= files.size())
+				{
+					memset(dst + filled, 0, want - filled);
+					return true;
+				}
+				const pfs::InnerFile& f = files[fileIdx];
+				uint64_t remaining = f.size - bytesReadInFile;
+				if (remaining == 0)
+				{
+					fileIdx++;
+					bytesReadInFile = 0;
+					continue;
+				}
+				size_t take = (size_t)std::min<uint64_t>(want - filled, remaining);
+				if (!reader.ReadFile(f, bytesReadInFile, dst + filled, take))
+				{
+					status::fail("Read failed in inner image at file " + f.path);
+					return false;
+				}
+				filled += take;
+				bytesReadInFile += take;
+				bytesReadTotal += take;
+				if (bytesReadInFile == f.size)
+				{
+					fileIdx++;
+					bytesReadInFile = 0;
+				}
+			}
+			return true;
+		}
+	} stream{files, inner};
+
+	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
+	{
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		size_t bytes = (size_t)((b1 - b0) * BS);
+		if (bytes > cap)
+			return false;
+		return stream.read_into(dst, bytes);
+	};
+
+	std::vector<uint32_t> osz(nblk);
+	uint64_t rawBlocks = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	BatchReader batchReader(readBatchFn, (size_t)BATCH, (size_t)BATCH * BS, 2, nblk);
+
+	std::vector<std::vector<uint8_t>> enc(BATCH);
+	std::vector<uint64_t> batchOffsets(BATCH);
+	std::vector<uint32_t> batchSizes(BATCH, (uint32_t)BS);
+	for (uint64_t i = 0; i < BATCH; i++)
+		batchOffsets[i] = i * BS;
+
+	tui::Dashboard* dash = nullptr;
+	auto bar = make_progress("Packing package", (double)totalBytes, &dash);
+	struct DashGuard { tui::Dashboard* p; ~DashGuard() { delete p; } } dashGuard{dash};
+
+	for (uint64_t b0 = 0; b0 < nblk; b0 += BATCH)
+	{
+		uint64_t batchIdx = b0 / BATCH;
+		const uint8_t* in = batchReader.get(batchIdx);
+		if (!in)
+		{
+			bar.cancel();
+			status::fail("Read failed while packing package");
+			out.abort_and_delete();
+			::CloseHandle(pkgFile);
+			return 1;
+		}
+		uint64_t b1 = std::min(nblk, b0 + BATCH);
+		uint64_t cnt = b1 - b0;
+		if (!lz4_compress_blocks(in, batchOffsets, batchSizes, false, cnt, level, nth, opts.verify, enc))
+		{
+			bar.cancel();
+			out.abort_and_delete();
+			::CloseHandle(pkgFile);
+			return 1;
+		}
+		batchReader.release(batchIdx);
+		for (uint64_t i = 0; i < cnt; i++)
+		{
+			auto& o = enc[i];
+			osz[b0 + i] = (uint32_t)o.size();
+			if (o.size() == BS)
+				rawBlocks++;
+			if (!out.write_hashed(o.data(), o.size()))
+			{
+				bar.cancel();
+				out.abort_and_delete();
+				::CloseHandle(pkgFile);
+				return 1;
+			}
+		}
+		bar.update(std::min(b1 * BS, totalBytes));
+		{
+			char stats[192];
+			snprintf(stats, sizeof(stats), "%llu / %llu blocks  |  %llu stored raw  |  out %s",
+			         (unsigned long long)b1, (unsigned long long)nblk,
+			         (unsigned long long)rawBlocks, status::fmt_bytes((double)out.opos).c_str());
+			bar.set_stats(stats);
+		}
+	}
+
+	if (stream.bytesReadTotal != totalBytes)
+	{
+		bar.cancel();
+		char buf[192];
+		snprintf(buf, sizeof(buf), "Read %llu bytes but expected %llu",
+		         (unsigned long long)stream.bytesReadTotal, (unsigned long long)totalBytes);
+		status::fail(buf);
+		out.abort_and_delete();
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+
+	Footer nf{};
+	auto writeTreeAndNames = [&](Footer& dstFooter) -> bool
+	{
+		// 1. Name table
+		dstFooter.sectionNames.offset = out.opos;
+		std::vector<uint32_t> nameOffsets(tb.nodeNames.size());
+		uint32_t curNameOff = 0;
+		for (size_t i = 0; i < tb.nodeNames.size(); i++)
+		{
+			nameOffsets[i] = curNameOff;
+			std::string_view name = tb.nodeNames[i];
+			if (name.size() > 0x7FFF)
+			{
+				fprintf(stderr, "node name too long (%zu chars, max %d): %.*s\n",
+				        name.size(), 0x7FFF, (int)std::min<size_t>(name.size(), 120), name.data());
+				return false;
+			}
+			if (name.size() >= 0x80)
+			{
+				uint8_t hdr[2] = {(uint8_t)((name.size() & 0x7F) | 0x80), (uint8_t)(name.size() >> 7)};
+				if (!out.write_hashed(hdr, 2))
+					return false;
+				curNameOff += 2;
+			}
+			else
+			{
+				uint8_t hdr[1] = {(uint8_t)(name.size() & 0x7F)};
+				if (!out.write_hashed(hdr, 1))
+					return false;
+				curNameOff += 1;
+			}
+			if (!out.write_hashed(name.data(), name.size()))
+				return false;
+			curNameOff += (uint32_t)name.size();
+		}
+		dstFooter.sectionNames.size = out.opos - dstFooter.sectionNames.offset;
+
+		// 2. File tree (BFS, lexicographically sorted per directory)
+		std::queue<PackNode*> q;
+		q.push(&tb.root);
+		uint32_t currentIndex = 1;
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			if (node->isFile)
+			{
+				node->nodeStartIndex = 0xFFFFFFFFu;
+				continue;
+			}
+			std::sort(node->subnodes.begin(), node->subnodes.end(),
+			          [&](PackNode* a, PackNode* b)
+			          {
+				          return CompareNodeName(tb.nodeNames[a->nameIndex], tb.nodeNames[b->nameIndex]) > 0;
+			          });
+			node->nodeStartIndex = currentIndex;
+			currentIndex += (uint32_t)node->subnodes.size();
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+
+		dstFooter.sectionFileTree.offset = out.opos;
+		q.push(&tb.root);
+		while (!q.empty())
+		{
+			PackNode* node = q.front();
+			q.pop();
+			FileDirectoryEntry tmp{};
+			tmp.SetTypeAndNameOffset(node->isFile, node == &tb.root ? 0x7FFFFFFFu : nameOffsets[node->nameIndex]);
+			if (node->isFile)
+			{
+				tmp.SetFileOffset(node->fileOffset);
+				tmp.SetFileSize(node->fileSize);
+			}
+			else
+			{
+				tmp.directoryRecord.nodeStartIndex = node->nodeStartIndex;
+				tmp.directoryRecord.count = (uint32_t)node->subnodes.size();
+				tmp.directoryRecord._reserved = 0;
+			}
+			FileDirectoryEntry::Serialize(&tmp, 1, &tmp);
+			if (!out.write_hashed(&tmp, sizeof(tmp)))
+				return false;
+			for (PackNode* c : node->subnodes)
+				q.push(c);
+		}
+		dstFooter.sectionFileTree.size = out.opos - dstFooter.sectionFileTree.offset;
+
+		// 3. Empty metadata sections
+		dstFooter.sectionMetaDirectory = {out.opos, 0};
+		dstFooter.sectionMetaData = {out.opos, 0};
+		return true;
+	};
+
+	status::phase("Writing name table, file tree and footer...");
+	if (!write_offset_records_and_footer(out, nf, osz, nblk, nrec, writeTreeAndNames))
+	{
+		bar.cancel();
+		out.abort_and_delete();
+		::CloseHandle(pkgFile);
+		return 1;
+	}
+	::CloseHandle(pkgFile);
+	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
+	char buf[256];
+	snprintf(buf, sizeof(buf),
+	         "Done: %s raw -> %s KYL4 (%.1f%%), %llu blocks stored raw, %s total (%s)",
+	         status::fmt_gb((double)totalBytes).c_str(), status::fmt_gb((double)out.opos).c_str(),
+	         pct, (unsigned long long)rawBlocks, status::fmt_duration(total).c_str(),
+	         status::fmt_rate(totalBytes / std::max(total, 1e-6)).c_str());
+	bar.finish(buf);
+	return 0;
+}
+
 // --- PS5 .pkg (debug package) inspection --------------------------------------
 //
 // Reports the package's container structure and CNT metadata without extracting
-// game content. Full .pkg -> KYL4 packing is not implemented: the outer PFS is
-// XTS-encrypted (debug key ladder in pkg_crypto.h, not yet validated end-to-end)
-// and the inner image may be Oodle Kraken compressed (GPL-3.0 decoder, not
-// vendored). Retail packages are refused (console-provisioned key).
+// game content. Used for metadata-only packages (no inner game image). Packages
+// WITH an inner image are converted by pack_pkg above.
 static int inspect_pkg(const std::wstring& inPath)
 {
 	pkg::Reader r;
@@ -2272,7 +2679,7 @@ static int inspect_pkg(const std::wstring& inPath)
 	return 1;
 }
 
-static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false, bool isUfs2 = false)
+static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false, bool isUfs2 = false, bool isPkg = false)
 {
 	std::wstring p = rawInPath;
 	while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
@@ -2294,6 +2701,8 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 		return p.substr(0, p.size() - 7) + L".lz4.zar";
 	if (isUfs2 && p.size() >= 6 && _wcsicmp(p.c_str() + p.size() - 6, L".ffpkg") == 0)
 		return p.substr(0, p.size() - 6) + L".lz4.zar";
+	if (isPkg && p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".pkg") == 0)
+		return p.substr(0, p.size() - 4) + L".lz4.zar";
 	return p + L".lz4.zar";
 }
 
@@ -2466,12 +2875,36 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 	}
 	if (isPkg)
 	{
-		// .pkg inputs are inspected, not packed (see inspect_pkg).
-		return inspect_pkg(inPath);
+		// Probe the outer PFS: a package WITH an inner game image (pfs_image.dat) is converted by
+		// pack_pkg; a metadata-only package (no inner image) is inspected (returns 4).
+		bool hasInnerImage = false;
+		{
+			pkg::Reader probe;
+			std::string perr;
+			if (probe.Open(inPath, &perr) && !probe.fih().isRetail())
+			{
+				HANDLE pf = ::CreateFileW(inPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+				                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (pf != INVALID_HANDLE_VALUE)
+				{
+					pfs::FileImageSource ps(pf);
+					pfs::Reader po;
+					if (po.OpenSource(ps, probe.fih().pfsOffset, probe.fih().superblockOffset, true, &perr))
+					{
+						pfs::Node n;
+						hasInnerImage = po.GetFile("pfs_image.dat", &n) && po.GetFile("naps_pkg_layout.dat", &n);
+					}
+					::CloseHandle(pf);
+				}
+			}
+		}
+		if (!hasInnerImage)
+			return inspect_pkg(inPath);
+		// Fall through to the pack path below with the .pkg output-name derivation.
 	}
 
 	std::wstring outPath = explicitOut.empty()
-	                        ? derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2)
+	                        ? derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2, isPkg)
 	                        : explicitOut;
 	// Announce the resolved output path so the user always knows where the
 	// archive will be written.
@@ -2505,9 +2938,19 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 	// Pre-flight: measure the raw input and verify the output volume has room for
 	// a realistic estimate of the compressed archive. Aborts only when free space
 	// is clearly insufficient; warns when tight. --no-space-check skips this.
+	//
+	// For .pkg inputs the file size is NOT the logical content size (a compressed package's
+	// pfs_image.dat is smaller than the expanded inner image it reconstructs to), so measuring
+	// the .pkg file would under-estimate. The space check is skipped for .pkg; pack_pkg reports
+	// the logical size up front and does its own read-consistency check.
 	{
 		uint64_t rawBytes = 0;
-		if (measure_raw_bytes(inPath, isDir, rawBytes))
+		if (isPkg)
+		{
+			status::warn("Space check skipped for .pkg (logical content size differs from file size); "
+			             "ensure the output volume has room for the expanded image.");
+		}
+		else if (measure_raw_bytes(inPath, isDir, rawBytes))
 		{
 			if (!check_space_for_output(outPath, rawBytes, opts.skipSpaceCheck))
 				return 1;
@@ -2526,6 +2969,8 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 		return pack_ffpfsc(inPath, outPath, level, nth, opts);
 	if (isUfs2)
 		return pack_ufs2(inPath, outPath, level, nth, opts);
+	if (isPkg)
+		return pack_pkg(inPath, outPath, level, nth, opts);
 	return convert_zar(inPath, outPath, level, nth, opts);
 }
 
