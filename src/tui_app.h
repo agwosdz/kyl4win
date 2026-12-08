@@ -726,15 +726,15 @@ private:
 			}
 			else if (k.key == Key::Enter || (k.key == Key::Char && (k.ch == L's' || k.ch == L'S')))
 			{
-				// Enter (or S) converts. If nothing has been toggled in with Space,
-				// the item under the cursor is used as the selection — hovering IS
-				// selecting, so the user never has to press Space first.
+				// Enter (or S) is a direct single-item action on the hovered entry.
+				// If nothing has been toggled in with Space, the item under the cursor
+				// is used — hovering IS selecting, so Space is never required.
 				if (m_entries.empty())
 					continue;
 				const Entry& e = m_entries[m_cursor];
 				if (!m_selected.empty())
 				{
-					// A selection exists: convert the whole selection.
+					// A selection exists: act on the whole selection.
 					m_mode = Mode::Options;
 					m_optFocus = 0;
 					return false;
@@ -744,17 +744,15 @@ private:
 					go_up();
 					continue;
 				}
-				if (e.isDir && k.key == Key::Enter)
+				if (e.isDir)
 				{
-					// Enter on a directory with no selection: navigate into it.
-					// (S on a directory still defaults to selecting it, since S is
-					// explicitly the "convert what I'm pointing at" key.)
+					// Folders cannot be converted directly; the direct action for a
+					// folder is to open it.
 					m_cwd = m_cwd / e.name;
 					refresh();
 					continue;
 				}
-				// No selection: default to the item under the cursor (file, or a
-				// directory when S was pressed).
+				// A convertible file: direct single-item conversion.
 				m_selected.clear();
 				m_selected.push_back(m_cwd / e.name);
 				m_mode = Mode::Options;
