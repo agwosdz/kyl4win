@@ -48,6 +48,10 @@ struct FihHeader
 	uint8_t formatVersion = 0; // byte 6: must be 3
 	uint64_t pfsOffset = 0;   // 0x10
 	uint64_t pfsSize = 0;     // 0x18
+	uint64_t superblockOffset = 0; // 0x20: absolute file offset of the OUTER-PFS superblock
+	                               // (plaintext PFS block 0; the seed for the XTS key ladder
+	                               //  lives at superblockOffset + 0x370). This is NOT pfsOffset:
+	                               //  the region at pfsOffset is the encrypted outer image.
 	uint64_t cntOffset = 0;   // 0x58 (embedded CNT)
 	bool isRetail() const { return signedFlag == 0x80; }
 	bool isDebug() const { return signedFlag == 0x00; }
@@ -196,6 +200,7 @@ inline bool Reader::ParseFih(std::string* err)
 	auto rd64 = [&](int off) { uint64_t v; memcpy(&v, hdr + off, 8); return v; };
 	m_fih.pfsOffset = rd64(0x10);
 	m_fih.pfsSize = rd64(0x18);
+	m_fih.superblockOffset = rd64(0x20);
 	m_fih.cntOffset = rd64(0x58);
 
 	if (m_fih.formatVersion != 3)
