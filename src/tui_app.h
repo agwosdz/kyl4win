@@ -953,7 +953,13 @@ private:
 				mark = line_of(status::c_red(), "FAIL", status::c_reset());
 			lines.push_back(line_of("   ", mark, "  ", name));
 		}
-		lines.push_back(" " + std::string(status::c_dim()) + "Output archive: <input name>.lz4.zar" + status::c_reset());
+		// Only show the output-archive hint when something was actually converted;
+		// an inspected-only package (rc == 4) produces no archive.
+		bool anyConverted = false;
+		for (const auto& [name, rc] : m_results)
+			if (rc == 0) { anyConverted = true; break; }
+		if (anyConverted)
+			lines.push_back(" " + std::string(status::c_dim()) + "Output archive: <input name>.lz4.zar" + status::c_reset());
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
 		m_screen.draw(lines);
