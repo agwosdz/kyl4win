@@ -580,8 +580,18 @@ private:
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
-	std::vector<std::pair<std::string, int>> m_results; // (input name, rc) per batch item
-	std::vector<std::string> m_resultOutputs;           // resolved output archive path per batch item (empty when not converted)
+
+	// Per-batch-item conversion record for the Results screen.
+	struct ResultItem
+	{
+		std::string inputName;    // original input path (UTF-8)
+		uint64_t inputSize = 0;   // original size in bytes (file size, or recursive folder total)
+		std::string outputName;   // resolved output archive path (empty when not converted)
+		uint64_t outputSize = 0;  // archive size in bytes (0 when not converted)
+		int rc = 0;               // 0 = converted, 4 = inspected, other = failed
+		bool hasSize = false;     // false when the input size could not be measured
+	};
+	std::vector<ResultItem> m_results;
 
 	static constexpr int kLevelMin = 2;
 	static constexpr int kLevelMax = 12;
@@ -600,6 +610,60 @@ private:
 		if (name.size() == 24 && _wcsnicmp(name.c_str(), L"System Volume Information", 24) == 0)
 			return true;
 		return false;
+	}
+
+	// Total size in bytes of an input: the file size for a regular file, or the recursive
+	// sum of regular files for a directory (symlinks/inaccessible entries skipped). Returns
+	// false only when the path cannot be stat'd at all.
+	static bool measure_input_size(const std::wstring& path, uint64_t& outBytes)
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		if (fs::is_directory(path, ec))
+		{
+			uint64_t total = 0;
+			for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+			     it != end && !ec; it.increment(ec))
+			{
+				if (it->is_regular_file(ec))
+				{
+					uintmax_t sz = it->file_size(ec);
+					if (!ec)
+						total += (uint64_t)sz;
+				}
+			}
+			outBytes = total;
+			return true;
+		}
+		uintmax_t sz = fs::file_size(path, ec);
+		if (ec)
+			return false;
+		outBytes = (uint64_t)sz;
+		return true;
+	}
+
+	// Format a byte count for the Results summary (e.g. "1.23 GB", "456.0 MB", "12.3 KB").
+	static std::string fmt_size(uint64_t bytes)
+	{
+		const double kb = 1024.0, mb = kb * 1024.0, gb = mb * 1024.0;
+		char buf[64];
+		if (bytes >= (uint64_t)gb)
+			snprintf(buf, sizeof(buf), "%.2f GB", (double)bytes / gb);
+		else if (bytes >= (uint64_t)mb)
+			snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / mb);
+		else if (bytes >= (uint64_t)kb)
+			snprintf(buf, sizeof(buf), "%.1f KB", (double)bytes / kb);
+		else
+			snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)bytes);
+		return buf;
+	}
+
+	// Format a compression ratio as a percentage (e.g. "38.0%").
+	static std::string fmt_pct(double pct)
+	{
+		char buf[32];
+		snprintf(buf, sizeof(buf), "%.1f%%", pct);
+		return buf;
 	}
 
 	void refresh()
@@ -884,19 +948,29 @@ private:
 		m_screen.exit();
 		int nth = (m_threads <= 0) ? hw : m_threads;
 		m_results.clear();
-		m_resultOutputs.clear();
 		int okCount = 0, inspectCount = 0;
 		for (const auto& sel : m_selected)
 		{
 			status::phase("Converting: " + w2u(sel));
 			g_lastOutputPath.clear();
 			int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
-			m_results.emplace_back(w2u(sel), rc);
-			m_resultOutputs.push_back(rc == 0 ? w2u(g_lastOutputPath) : std::string());
+
+			ResultItem item;
+			item.inputName = w2u(sel);
+			item.rc = rc;
+			item.hasSize = measure_input_size(sel, item.inputSize);
 			if (rc == 0)
+			{
+				item.outputName = w2u(g_lastOutputPath);
+				std::error_code sec;
+				uintmax_t osz = fs::file_size(g_lastOutputPath, sec);
+				if (!sec)
+					item.outputSize = (uint64_t)osz;
 				okCount++;
+			}
 			else if (rc == 4)
 				inspectCount++; // inspected but nothing to pack (e.g. metadata-only .pkg)
+			m_results.push_back(std::move(item));
 		}
 		m_lastRc = (okCount + inspectCount == (int)m_selected.size()) ? 0 : 1;
 		if (inspectCount > 0 && okCount == 0)
@@ -968,21 +1042,38 @@ private:
 			lines.push_back(" " + std::string(status::c_green()) + "OK" + status::c_reset() + "  " + m_lastMsg);
 		else
 			lines.push_back(" " + std::string(status::c_red()) + "FAIL" + status::c_reset() + "  " + m_lastMsg);
-		// Per-item results (batch): one line each, OK/INSPECTED/FAIL + the input name,
-		// and for converted items the resolved output archive on the following line.
-		for (size_t i = 0; i < m_results.size(); i++)
+		// Per-item results: status + input name, then a summary line with the original size,
+		// the resolved archive, its size, and the compression ratio (archive / original).
+		for (const auto& item : m_results)
 		{
-			const auto& [name, rc] = m_results[i];
 			std::string mark;
-			if (rc == 0)
+			if (item.rc == 0)
 				mark = line_of(status::c_green(), "OK", status::c_reset());
-			else if (rc == 4)
+			else if (item.rc == 4)
 				mark = line_of(status::c_yellow(), "INSPECTED", status::c_reset());
 			else
 				mark = line_of(status::c_red(), "FAIL", status::c_reset());
-			lines.push_back(line_of("   ", mark, "  ", name));
-			if (rc == 0 && i < m_resultOutputs.size() && !m_resultOutputs[i].empty())
-				lines.push_back(line_of("     ", status::c_dim(), "-> ", status::c_reset()) + m_resultOutputs[i]);
+			lines.push_back(line_of("   ", mark, "  ", item.inputName));
+
+			if (item.rc == 0)
+			{
+				std::string summary = line_of("       ", status::c_dim());
+				if (item.hasSize)
+					summary += fmt_size(item.inputSize);
+				else
+					summary += "?";
+				summary += status::c_reset() + line_of("  ->  ", status::c_dim()) + item.outputName;
+				if (item.outputSize > 0)
+				{
+					summary += line_of("  ", status::c_dim()) + fmt_size(item.outputSize);
+					if (item.hasSize && item.inputSize > 0)
+					{
+						double pct = 100.0 * (double)item.outputSize / (double)item.inputSize;
+						summary += line_of("  (", status::c_dim()) + fmt_pct(pct) + line_of(")", status::c_dim());
+					}
+				}
+				lines.push_back(summary);
+			}
 		}
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
