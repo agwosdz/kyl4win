@@ -832,7 +832,7 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"1-9 drive · Up/Down move · Space toggle · Enter/S convert · Esc/Backspace up · q quit", status::c_reset()));
+				"1-9 or Left/Right drive · Up/Down move · Space toggle · Enter/S convert · Esc/Backspace up · q quit", status::c_reset()));
 
 			m_screen.draw(lines);
 
@@ -846,6 +846,23 @@ private:
 					m_cwd = fs::path(drives[idx]);
 					refresh();
 				}
+				continue;
+			}
+			// Left/Right cycle through the drives in the selector bar (wrapping).
+			if ((k.key == Key::Left || k.key == Key::Right) && !drives.empty())
+			{
+				int dir = (k.key == Key::Right) ? 1 : -1;
+				// Find the current drive's position (or start from the beginning/end).
+				int cur = -1;
+				for (size_t i = 0; i < drives.size(); i++)
+					if (drives[i] == curDrive) { cur = (int)i; break; }
+				int next;
+				if (cur < 0)
+					next = (dir > 0) ? 0 : (int)drives.size() - 1;
+				else
+					next = (cur + dir + (int)drives.size()) % (int)drives.size();
+				m_cwd = fs::path(drives[next]);
+				refresh();
 				continue;
 			}
 			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
