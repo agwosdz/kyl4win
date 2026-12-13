@@ -138,7 +138,8 @@ LONG WINAPI tui_unhandled_filter(EXCEPTION_POINTERS* ep)
 	fprintf(stderr, "\nFATAL: unhandled exception %s at %p\n",
 	        code.c_str(), ep->ExceptionRecord->ExceptionAddress);
 	return EXCEPTION_EXECUTE_HANDLER;
-}#else
+}
+#else
 static int tui_unhandled_filter(int) { return 0; }
 #endif
 
@@ -1373,7 +1374,8 @@ inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> con
 	// Catch SEH exceptions (access violations, etc.) that C++ catch(...) does not
 	// catch on MinGW: log them, leave the alt screen, and report.
 	#ifdef _WIN32
-	SetUnhandledExceptionFilter(tui_unhandled_filter);#else
+	SetUnhandledExceptionFilter(tui_unhandled_filter);
+#else
 	(void)0;
 #endif
 	tui_log("=== tui_app::run ===");

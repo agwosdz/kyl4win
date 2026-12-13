@@ -125,6 +125,7 @@ inline void console::exit()
 // the window, so no VT repaint race), then nudge a repaint.
 inline void console::draw(const std::vector<std::string>& lines)
 {
+	if (getenv("KYL4_NODRAW")) return;
 	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
 	if (h == INVALID_HANDLE_VALUE)
 		return;
@@ -179,6 +180,7 @@ inline void console::draw(const std::vector<std::string>& lines)
 
 inline console::KeyEvent console::read_key()
 {
+	if (getenv("KYL4_NOKEY")) return {console::Key::None, 0};
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
 	for (;;)
 	{

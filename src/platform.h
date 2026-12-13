@@ -102,6 +102,10 @@ inline std::wstring u82w(std::string_view s)
 }
 #endif
 
+// UTF-16 <-> UTF-8 conversion (both platforms).
+std::string w2u8v(std::wstring_view w);
+std::wstring u82w(std::string_view s);
+
 // Last OS error as a number, and its text (Win32 error code / errno string).
 inline int last_error();
 inline std::string err_str(int e);
@@ -172,6 +176,30 @@ inline bool plat::free_space(const std::wstring& path, uint64_t& out)
 		return false;
 	out = (uint64_t)freeBytes.QuadPart;
 	return true;
+}
+
+inline std::string plat::w2u8v(std::wstring_view w)
+{
+	if (w.empty())
+		return {};
+	int len = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+	if (len <= 0)
+		return {};
+	std::string out((size_t)len, '\0');
+	::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
+	return out;
+}
+
+inline std::wstring plat::u82w(std::string_view s)
+{
+	if (s.empty())
+		return {};
+	int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+	if (len <= 0)
+		return {};
+	std::wstring out((size_t)len, L'\0');
+	::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), len);
+	return out;
 }
 
 inline int plat::last_error() { return (int)::GetLastError(); }
