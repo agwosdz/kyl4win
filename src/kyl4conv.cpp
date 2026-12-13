@@ -79,6 +79,8 @@ static bool g_tui = false;
 static status::Progress<tui::Dashboard> make_progress(const std::string& label, double totalBytes,
                                                       tui::Dashboard** outDash)
 {
+	tui_app::tui_log("make_progress: g_tui=" + std::to_string(g_tui) + " live=" +
+	        std::to_string((int)status::g_live.active.load()) + " label=" + label);
 	if (g_tui)
 	{
 		*outDash = new tui::Dashboard(label);
@@ -3186,6 +3188,7 @@ int main()
 	if (g_tui && pos.empty() && !showHelp)
 	{
 		int rc = launchTui();
+		tui_app::tui_log("main: launchTui rc=" + std::to_string(rc));
 		if (rc == 100)
 		{
 			// No console: fall through to the CLI (usage + exit 2 below).
