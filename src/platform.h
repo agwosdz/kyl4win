@@ -9,6 +9,9 @@
 #include <string>
 
 #ifdef _WIN32
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A00000E // bcrypt SHA3 handles need this before windows.h
+#endif
 #include <windows.h>
 #else
 #include <cerrno>

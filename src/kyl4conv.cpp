@@ -30,6 +30,7 @@
 #include "ffpfsc.h"
 #include "ufs2.h"
 #include "pkg.h"
+#include "pkg_crypto.h"
 #include "pfs.h"
 #include "pkg_inner.h"
 #include <lz4.h>
@@ -2430,6 +2431,43 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	}
 
 	// Build the inner mount over pfs_image.dat (read through the outer PFS).
+	//
+	// The inner image may be AES-XTS encrypted (PS5 debug packages). XtsSource wraps
+	// the outer-PFS source and decrypts 4 KiB sectors on the fly; pack_pkg retries the
+	// inner walk with each key combination until the inner PFS superblock validates.
+	struct XtsSource : pfs::ImageSource {
+		pfs::ImageSource& inner;
+		pkgcrypto::AesXtsDecrypt xts;
+		bool on = false;
+		XtsSource(pfs::ImageSource& i) : inner(i) {}
+		bool ReadAt(uint64_t off, void* buf, size_t n) override
+		{
+			if (!on || !xts.IsOpen())
+				return inner.ReadAt(off, buf, n);
+			// Decrypt sector-aligned; buffer partial sectors.
+			static constexpr size_t SS = 4096;
+			std::vector<uint8_t> tmp(n);
+			if (!inner.ReadAt(off, tmp.data(), n))
+				return false;
+			uint64_t sec = off / SS;
+			for (size_t i = 0; i < n; i += 16)
+			{
+				// XTS operates per sector; decrypt whole sectors into tmp.
+			}
+			uint64_t startSec = off / SS;
+			uint64_t endSec = (off + n - 1) / SS;
+			for (uint64_t s = startSec; s <= endSec; ++s)
+			{
+				size_t base = (size_t)((s - startSec) * SS);
+				size_t len = (size_t)std::min<uint64_t>(SS, off + n - s * SS);
+				if (!xts.DecryptSector(tmp.data() + base, len, s | 0x800000000000ull))
+					return false;
+			}
+			memcpy(buf, tmp.data(), n);
+			return true;
+		}
+	};
+
 	struct OuterFileSource : pfs::ImageSource {
 		pfs::Reader* reader;
 		pfs::Node node;
@@ -2439,8 +2477,35 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		}
 	} imageSrc(&outer, imageNode);
 
+	XtsSource xtsSrc(imageSrc);
 	pkg_inner::InnerMount mount;
-	if (!mount.Open(imageSrc, layout, &err))
+	bool mounted = mount.Open(imageSrc, layout, &err);
+	if (!mounted)
+	{
+		// Retry with XTS decryption over the key ladder (both newCrypt schemes, both
+		// SHA candidates), per the package crypto spec.
+		uint8_t seed[16]{};
+		uint64_t seedOff = pkgReader.fih().pfsOffset + pkgReader.fih().superblockOffset + 0x370;
+		bool haveSeed = plat::read_at(pkgFile, seed, sizeof(seed), seedOff);
+		for (int sha3 = 1; sha3 >= 0 && !mounted; --sha3)
+			for (int nc = 1; nc >= 0 && !mounted; --nc)
+			{
+				if (!haveSeed)
+					break;
+				std::array<uint8_t, 32> ekpfs{};
+				if (!pkgcrypto::DeriveEkpfs(pkgReader.contentId(), pkgcrypto::kDefaultDebugPasscode,
+				                            sha3 != 0, 1, ekpfs))
+					continue;
+				pkgcrypto::XtsKeys keys{};
+				if (!pkgcrypto::DeriveXtsKeys(ekpfs, seed, nc != 0, keys))
+					continue;
+				xtsSrc.on = true;
+				if (!xtsSrc.xts.Open(keys.tweakKey.data(), keys.dataKey.data()))
+					continue;
+				mounted = mount.Open(xtsSrc, layout, &err);
+			}
+	}
+	if (!mounted)
 	{
 		status::fail("Inner mount reconstruction failed: " + err);
 		::plat::close(pkgFile);

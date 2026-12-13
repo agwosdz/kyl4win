@@ -94,6 +94,9 @@ target_include_directories(kyl4conv PRIVATE
 )
 target_link_libraries(kyl4conv PRIVATE zarchive libzstd_static kyty_lz4 kyty_miniz Threads::Threads)
 if(WIN32)
+	target_link_libraries(kyl4conv PRIVATE bcrypt)
+endif()
+if(WIN32)
 	target_link_libraries(kyl4conv PRIVATE shell32)
 endif()
 
