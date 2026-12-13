@@ -31,9 +31,12 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#endif
+#include "console.h"
+#ifdef _WIN32
+#define plat_wcsnicmp(a, b, n) _wcsnicmp((a), (b), (n))
 #else
-#include <termios.h>
-#include <unistd.h>
+#define plat_wcsnicmp(a, b, n) wcsncasecmp((a), (b), (n))
 #endif
 
 #include <algorithm>
@@ -52,19 +55,8 @@
 
 #include "status.h"
 
-#ifdef _WIN32
-inline int plat_pid() { return (int)::GetCurrentProcessId(); }
-#else
-inline int plat_pid() { return (int)::getpid(); }
-#endif
-
 namespace tui_app
 {
-#ifdef _WIN32
-#else
-
-#endif
-
 
 namespace fs = std::filesystem;
 
@@ -105,10 +97,7 @@ inline void tui_log(const std::string& msg)
 		return;
 	SYSTEMTIME st;
 	GetLocalTime(&st);
-	char stamp[32];
-	std::snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%03d",
-	             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-	fprintf(f, "[%s] %s\n", stamp, msg.c_str());
+	fprintf(f, "[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.c_str());
 	fclose(f);
 #else
 	const char* tmp = std::getenv("TEMP");
@@ -149,240 +138,33 @@ LONG WINAPI tui_unhandled_filter(EXCEPTION_POINTERS* ep)
 	fprintf(stderr, "\nFATAL: unhandled exception %s at %p\n",
 	        code.c_str(), ep->ExceptionRecord->ExceptionAddress);
 	return EXCEPTION_EXECUTE_HANDLER;
-}
-#else
+}#else
 static int tui_unhandled_filter(int) { return 0; }
 #endif
 
 
 // ---- keyboard -----------------------------------------------------------------
 
-enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, Click, Home, End, PageUp, PageDown, Resize, None };
+using Key = console::Key;
 
-struct KeyEvent
-{
-	Key key = Key::None;
-	uint32_t ch = 0;   // for Key::Char
-	int mx = 0, my = 0; // for Key::Click (console cell coordinates)
-};
+using KeyEvent = console::KeyEvent;
 
 // Blocking read of one key press. Arrow keys / Enter / Esc / Backspace / Tab are
 // translated; printable characters come back as Key::Char with the UTF-16 code.
 // Non-key events (mouse, window-buffer resizes) and key-up records are skipped.
 // QuickEdit/Mark mode is disabled on entry (see disable_quick_edit) so a stray
 // click cannot start a text selection that freezes the screen.
-#ifdef _WIN32
-#else
-static uint32_t decode_utf8(const char* p, size_t len)
-{
-	if (len == 0) return 0;
-	unsigned char c = (unsigned char)p[0];
-	if (len == 1) return c;
-	if ((c & 0xE0) == 0xC0 && len >= 2)
-		return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
-	if ((c & 0xF0) == 0xE0 && len >= 3)
-		return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) | ((unsigned char)p[2] & 0x3F);
-	if ((c & 0xF8) == 0xF0 && len >= 4)
-		return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) | ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) | ((unsigned char)p[3] & 0x3F);
-	return c;
-}
-#endif
-
 inline KeyEvent read_key()
-{
-#ifdef _WIN32
-	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-	for (;;)
 	{
-		INPUT_RECORD ir;
-		DWORD n = 0;
-		if (!::ReadConsoleInputW(hin, &ir, 1, &n))
-		{
-			tui_log("read_key: ReadConsoleInputW FAILED err=" + std::to_string(GetLastError()));
-			// stdin is not a console (piped/redirected): do not spin — yield and
-			// report None so callers can decide (the app exits on repeated None).
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			return {Key::None, 0};
-		}
-		// Resize events are SKIPPED here: conhost emits one per repaint, so
-		// returning them as keys buries real input under a flood. Resizes are
-		// detected by polling the console size in the frame loops instead.
-		if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT)
-			continue;
-		if (ir.EventType == MOUSE_EVENT)
-		{
-			const MOUSE_EVENT_RECORD& m = ir.Event.MouseEvent;
-			if (m.dwEventFlags & MOUSE_WHEELED)
-				return ((int)m.dwButtonState & 0xFFFF) > 0 ? KeyEvent{Key::Up, 0, 0, 0}
-				                                           : KeyEvent{Key::Down, 0, 0, 0};
-			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
-			    !(m.dwEventFlags & DOUBLE_CLICK))
-				return KeyEvent{Key::Click, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
-			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
-			    (m.dwEventFlags & DOUBLE_CLICK))
-				return KeyEvent{Key::Enter, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
-			continue;
-		}
-		if (ir.EventType != KEY_EVENT)
-			continue; // menu events: not input
-		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
-		if (!k.bKeyDown)
-			continue; // ignore key-up records
-
-		switch (k.wVirtualKeyCode)
-		{
-		case VK_UP:    return {Key::Up, 0};
-		case VK_DOWN:  return {Key::Down, 0};
-		case VK_LEFT:  return {Key::Left, 0};
-		case VK_RIGHT: return {Key::Right, 0};
-		case VK_RETURN: return {Key::Enter, 0};
-		case VK_BACK:  return {Key::Backspace, 0};
-		case VK_ESCAPE:return {Key::Escape, 0};
-		case VK_TAB:   return {Key::Tab, 0};
-		case VK_HOME:  return {Key::Home, 0};
-		case VK_END:   return {Key::End, 0};
-		case VK_PRIOR: return {Key::PageUp, 0};
-		case VK_NEXT:  return {Key::PageDown, 0};
-		}
-		wchar_t c = k.uChar.UnicodeChar;
-		if (c != 0)
-			return {Key::Char, static_cast<uint32_t>(c)};
+		return console::read_key();
 	}
-#else
-	unsigned char c = 0;
-	ssize_t r = ::read(0, &c, 1);
-	if (r <= 0)
-	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
-		return {Key::None, 0};
-	}
-	if (c == '\r' || c == '\n')
-		return {Key::Enter, 0};
-	if (c == 0x7f || c == 0x08)
-		return {Key::Backspace, 0};
-	if (c == 0x1b)
-	{
-		unsigned char c2 = 0;
-		if (::read(0, &c2, 1) <= 0)
-			return {Key::Escape, 0};
-		if (c2 != '[')
-			return {Key::Escape, 0};
-		std::string params;
-		char fin = 0;
-		for (;;)
-		{
-			unsigned char pc = 0;
-			if (::read(0, &pc, 1) <= 0)
-				break;
-			if (pc >= 0x40 && pc <= 0x7e) { fin = (char)pc; break; }
-			params.push_back((char)pc);
-		}
-		if (params.size() >= 2 && params[0] == '<')
-		{
-			int btn = 0, mx = 0, my = 0;
-			sscanf(params.c_str() + 1, "%d;%d;%d", &btn, &mx, &my);
-			return {Key::Click, 0, mx, my};
-		}
-		if (fin == 'A') return {Key::Up, 0};
-		if (fin == 'B') return {Key::Down, 0};
-		if (fin == 'C') return {Key::Right, 0};
-		if (fin == 'D') return {Key::Left, 0};
-		if (fin == 'H') return {Key::Home, 0};
-		if (fin == 'F') return {Key::End, 0};
-		if (params == "5~") return {Key::PageUp, 0};
-		if (params == "6~") return {Key::PageDown, 0};
-		return {Key::None, 0};
-	}
-	size_t seqLen = 1;
-	if ((c & 0xE0) == 0xC0) seqLen = 2;
-	else if ((c & 0xF0) == 0xE0) seqLen = 3;
-	else if ((c & 0xF8) == 0xF0) seqLen = 4;
-	std::string seq(1, (char)c);
-	for (size_t k = 1; k < seqLen; ++k)
-	{
-		unsigned char pc = 0;
-		if (::read(0, &pc, 1) <= 0) break;
-		seq.push_back((char)pc);
-	}
-	uint32_t cp = decode_utf8(seq.data(), seq.size());
-	return {Key::Char, cp};
-#endif
-}
-
 
 // Non-blocking key poll: returns a key if one is already pending, else None.
 // Used by the live conversion frame so Esc/q can cancel without a blocking read.
 inline KeyEvent try_key()
-{
-#ifdef _WIN32
-	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-	INPUT_RECORD ir;
-	DWORD n = 0;
-	if (!::PeekConsoleInputW(hin, &ir, 1, &n) || n == 0)
-		return {Key::None, 0, 0, 0};
-	if (ir.EventType != KEY_EVENT)
 	{
-		::ReadConsoleInputW(hin, &ir, 1, &n);
-		return {Key::None, 0, 0, 0};
+		return console::try_key();
 	}
-	const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
-	if (!k.bKeyDown)
-	{
-		::ReadConsoleInputW(hin, &ir, 1, &n);
-		return {Key::None, 0, 0, 0};
-	}
-	::ReadConsoleInputW(hin, &ir, 1, &n);
-	switch (k.wVirtualKeyCode)
-	{
-	case VK_UP:    return {Key::Up, 0, 0, 0};
-	case VK_DOWN:  return {Key::Down, 0, 0, 0};
-	case VK_LEFT:  return {Key::Left, 0, 0, 0};
-	case VK_RIGHT: return {Key::Right, 0, 0, 0};
-	case VK_RETURN:return {Key::Enter, 0, 0, 0};
-	case VK_BACK:  return {Key::Backspace, 0, 0, 0};
-	case VK_ESCAPE:return {Key::Escape, 0, 0, 0};
-	case VK_TAB:   return {Key::Tab, 0, 0, 0};
-	case VK_HOME:  return {Key::Home, 0, 0, 0};
-	case VK_END:   return {Key::End, 0, 0, 0};
-	}
-	wchar_t c = k.uChar.UnicodeChar;
-	if (c != 0)
-		return {Key::Char, (uint32_t)c, 0, 0};
-	return {Key::None, 0, 0, 0};
-#else
-	unsigned char c = 0;
-	ssize_t r = ::read(0, &c, 1);
-	if (r <= 0)
-		return {Key::None, 0};
-	if (c == '\r' || c == '\n')
-		return {Key::Enter, 0};
-	if (c == 'q')
-		return {Key::Escape, 0};
-	if (c == 0x1b)
-	{
-		unsigned char c2 = 0;
-		if (::read(0, &c2, 1) <= 0)
-			return {Key::Escape, 0};
-		if (c2 != '[')
-			return {Key::Escape, 0};
-		std::string params;
-		char fin = 0;
-		for (;;)
-		{
-			unsigned char pc = 0;
-			if (::read(0, &pc, 1) <= 0)
-				break;
-			if (pc >= 0x40 && pc <= 0x7e) { fin = (char)pc; break; }
-			params.push_back((char)pc);
-		}
-		if (fin == 'A') return {Key::Up, 0};
-		if (fin == 'B') return {Key::Down, 0};
-		return {Key::None, 0};
-	}
-	return {Key::None, 0};
-#endif
-}
-
 
 // ---- screen -------------------------------------------------------------------
 
@@ -391,31 +173,8 @@ inline KeyEvent try_key()
 // starts a text selection that FREEZES the screen and hides the cursor — the
 // "TUI appeared then disappeared" symptom. TUIs must own the mouse.
 inline void disable_quick_edit()
-{
-#ifdef _WIN32
-	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-	if (hin == INVALID_HANDLE_VALUE)
-		return;
-	DWORD mode = 0;
-	if (!GetConsoleMode(hin, &mode))
-		return;
-	DWORD cleared = (mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE)) | ENABLE_MOUSE_INPUT;
-	if (cleared != mode)
 	{
-		if (SetConsoleMode(hin, cleared))
-			tui_log("quick-edit: disabled (mode 0x" + std::to_string(mode) + " -> 0x" + std::to_string(cleared) + ")");
-		else
-			tui_log("quick-edit: SetConsoleMode FAILED err=" + std::to_string(GetLastError()));
 	}
-	else
-	{
-		tui_log("quick-edit: already disabled (mode 0x" + std::to_string(mode) + ")");
-	}
-#else
-	(void)0; // termios raw mode is set in run(); nothing to disable on POSIX.
-#endif
-}
-
 
 // Owns the alternate-screen session and draws padded, flicker-free frames.
 class Screen
@@ -456,43 +215,13 @@ public:
 
 	int width() const
 	{
-#ifdef _WIN32
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-		{
-			int w = info.srWindow.Right - info.srWindow.Left + 1;
-			if (w >= 20)
-				return w;
-		}
-		return 80;
-	#else
-		struct winsize ws{};
-		if (::ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20)
-			return ws.ws_col;
-		return 80;
-	#endif
-}
+		return console::width();
+	}
 
 	int height() const
 	{
-#ifdef _WIN32
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-		{
-			int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
-			if (hgt >= 8)
-				return hgt;
-		}
-		return 24;
-	#else
-		struct winsize ws{};
-		if (::ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 8)
-			return ws.ws_row;
-		return 24;
-	#endif
-}
+		return console::height();
+	}
 
 	// Draw `lines` directly into the console screen buffer with
 	// WriteConsoleOutputCharacter/Attribute, then force a window repaint.
@@ -510,217 +239,23 @@ public:
 	// window width, never mid-escape or mid-codepoint.
 	void draw(const std::vector<std::string>& lines)
 	{
-#ifdef _WIN32
-		if (!m_in)
-			return;
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (h == INVALID_HANDLE_VALUE)
-			return;
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (!GetConsoleScreenBufferInfo(h, &info))
-			return;
-
-		int w = info.srWindow.Right - info.srWindow.Left + 1;
-		int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
-		if (w < 20) w = 80;
-		if (hgt < 8) hgt = 24;
-
-		// Default attributes for this frame.
-		WORD defAttr = info.wAttributes;
-		WORD curAttr = defAttr;
-
-		// Row 0 of the visible window.
-		COORD origin = {info.srWindow.Left, info.srWindow.Top};
-		std::vector<WCHAR> chars((size_t)w * (size_t)hgt, L' ');
-		std::vector<WORD> attrs((size_t)w * (size_t)hgt, defAttr);
-
-		int used = 0;
-		for (; used < hgt && used < (int)lines.size(); ++used)
-		{
-			const std::string& s = lines[used];
-			size_t col = 0;   // visible columns written so far
-			size_t i = 0;
-			while (i < s.size() && col < (size_t)w)
-			{
-				unsigned char c = static_cast<unsigned char>(s[i]);
-				if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
-				{
-					// Parse the CSI sequence: parameters then a final byte.
-					i += 2;
-					std::string params;
-					while (i < s.size() && s[i] < 0x40)
-					{
-						params.push_back(s[i]);
-						++i;
-					}
-					if (i < s.size())
-					{
-						char fin = s[i];
-						++i;
-						apply_sgr(params, fin, curAttr, defAttr);
-					}
-					continue;
-				}
-				// One codepoint -> one column (UTF-8 decoded).
-				size_t seqLen = 1;
-				if ((c & 0xE0) == 0xC0) seqLen = 2;
-				else if ((c & 0xF0) == 0xE0) seqLen = 3;
-				else if ((c & 0xF8) == 0xF0) seqLen = 4;
-				if (i + seqLen > s.size())
-					break; // truncated sequence: drop it
-				WCHAR ch = decode_utf8(s.data() + i, seqLen);
-				if (ch != 0)
-				{
-					size_t idx = (size_t)used * (size_t)w + col;
-					chars[idx] = ch;
-					attrs[idx] = curAttr;
-				}
-				++col;
-				i += seqLen;
-			}
-			// Remaining columns on this row keep the default attr (spaces).
-		}
-
-		DWORD written = 0;
-		DWORD nattr = 0;
-		WriteConsoleOutputCharacterW(h, chars.data(), (DWORD)chars.size(), origin, &written);
-		WriteConsoleOutputAttribute(h, attrs.data(), (DWORD)attrs.size(), origin, &nattr);
-
-		// Force the terminal window to repaint from the screen buffer.
-		force_repaint();
-	#else
-		if (!m_in)
-			return;
-		int w = width();
-		int hgt = height();
-		std::string out;
-		out.reserve(4096);
-		out += "\x1b[H";
-		for (int row = 0; row < hgt && row < (int)lines.size(); ++row)
-		{
-			out += "\x1b[" + std::to_string(row + 1) + ";1H";
-			const std::string& ln = lines[row];
-			size_t cols = 0, i2 = 0;
-			while (i2 < ln.size() && cols < (size_t)w)
-			{
-				unsigned char c = (unsigned char)ln[i2];
-				size_t seqLen = 1;
-				if ((c & 0xE0) == 0xC0) seqLen = 2;
-				else if ((c & 0xF0) == 0xE0) seqLen = 3;
-				else if ((c & 0xF8) == 0xF0) seqLen = 4;
-				if (i2 + seqLen > ln.size())
-					break;
-				out.append(ln, i2, seqLen);
-				i2 += seqLen;
-				if (c != 0x1b)
-					++cols;
-			}
-			out += "\x1b[0m\x1b[K";
-		}
-		fwrite(out.data(), 1, out.size(), stdout);
-		std::fflush(stdout);
-#endif
-}
-
+		console::draw(lines);
+	}
 
 private:
 	// Interpret one CSI sequence (parameters + final byte) as an SGR change and
 	// update `cur`. Only the subsets the screens use are handled: m (bold), 2
 	// (dim/faint), 0 (reset), 30-37 / 90-97 (foreground), 40-47 / 100-107
-	// (background). Unknown sequences leave the attributes unchanged.
-#ifdef _WIN32
-	static void apply_sgr(const std::string& params, char fin, WORD& cur, WORD defAttr)
-	{
-#ifdef _WIN32
-		if (fin != 'm')
-			return; // ignore non-SGR CSI sequences
-		// Split parameters on ';'.
-		std::vector<int> vals;
-		size_t pos = 0;
-		while (pos <= params.size())
-		{
-			size_t nxt = params.find(';', pos);
-			std::string tok = (nxt == std::string::npos) ? params.substr(pos) : params.substr(pos, nxt - pos);
-			if (!tok.empty())
-			{
-				int v = 0;
-				for (char c : tok)
-				{
-					if (c >= '0' && c <= '9') v = v * 10 + (c - '0');
-				}
-				vals.push_back(v);
-			}
-			if (nxt == std::string::npos) break;
-			pos = nxt + 1;
-		}
-		if (vals.empty()) vals.push_back(0);
-		for (int v : vals)
-		{
-			if (v == 0)       cur = defAttr;                       // reset
-			else if (v == 1)  cur |= FOREGROUND_INTENSITY;         // bold
-			else if (v == 2)  cur &= (WORD)~FOREGROUND_INTENSITY;  // dim
-			else if (v >= 30 && v <= 37) cur = (WORD)((cur & ~7) | (v - 30 + 1)); // fg
-			else if (v >= 90 && v <= 97) cur = (WORD)((cur & ~7) | (v - 90 + 8)); // bright fg
-			else if (v >= 40 && v <= 47) cur = (WORD)((cur & ~0x70) | ((v - 40 + 1) << 4)); // bg
-			else if (v >= 100 && v <= 107) cur = (WORD)((cur & ~0x70) | ((v - 100 + 8) << 4)); // bright bg
-		}
-	#else
-		(void)params; (void)fin; (void)cur; (void)defAttr;
-	#endif
-}
-#else
-	static void apply_sgr(const std::string&, char, uint16_t&, uint16_t) {}
-#endif
 
 
-	// Decode a UTF-8 sequence of `len` bytes into a wchar_t (0 on failure).
-#ifdef _WIN32
-	static WCHAR decode_utf8(const char* p, size_t len)
-	{
-		unsigned char b0 = static_cast<unsigned char>(p[0]);
-		if (len == 1)
-			return (WCHAR)b0;
-		if ((b0 & 0xE0) == 0xC0 && len >= 2)
-			return (WCHAR)(((b0 & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F));
-		if ((b0 & 0xF0) == 0xE0 && len >= 3)
-			return (WCHAR)(((b0 & 0x0F) << 12) | (((unsigned char)p[1] & 0x3F) << 6) | ((unsigned char)p[2] & 0x3F));
-		if ((b0 & 0xF8) == 0xF0 && len >= 4)
-			return (WCHAR)(((b0 & 0x07) << 18) | (((unsigned char)p[1] & 0x3F) << 12) | (((unsigned char)p[2] & 0x3F) << 6) | ((unsigned char)p[3] & 0x3F));
-		return (WCHAR)b0;
-	}
-#else
-	static uint32_t decode_utf8(const char* p, size_t len) { (void)p; (void)len; return 0; }
-#endif
 
 
 	// Force a full window repaint by nudging the console window rectangle. This is
 	// the reliable Windows mechanism for "buffer is correct but window shows blank".
 	void force_repaint()
 	{
-#ifdef _WIN32
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (h == INVALID_HANDLE_VALUE)
-			return;
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (!GetConsoleScreenBufferInfo(h, &info))
-			return;
-		// Shrink the window by one column then restore it: forces a repaint.
-		SMALL_RECT rect = info.srWindow;
-		if (rect.Right > rect.Left)
-		{
-			SMALL_RECT shrunk = rect;
-			shrunk.Right -= 1;
-			if (SetConsoleWindowInfo(h, TRUE, &shrunk))
-			{
-				SMALL_RECT restored = rect;
-				SetConsoleWindowInfo(h, TRUE, &restored);
-			}
-		}
-	#else
-	std::fflush(stdout);
-#endif
-}
-
+	
+	}
 
 	bool m_in = false;
 	bool m_first = true;
@@ -740,34 +275,12 @@ inline std::string line_of(Args&&... args)
 
 inline std::string w2u(std::wstring_view w)
 {
-#ifdef _WIN32
-	if (w.empty())
-		return {};
-	int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-	if (len <= 0)
-		return {};
-	std::string out((size_t)len, '\0');
-	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
-	return out;
-#else
 	return plat::w2u8v(w);
-#endif
 }
 
 inline std::wstring u2w(const std::string& s)
 {
-#ifdef _WIN32
-	if (s.empty())
-		return {};
-	int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-	if (len <= 0)
-		return {};
-	std::wstring out((size_t)len, L'\0');
-	MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), len);
-	return out;
-#else
 	return plat::u82w(s);
-#endif
 }
 
 // Extension-based type tag for the browser (a UI hint only; the engine does the
@@ -831,10 +344,8 @@ public:
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
 		}
-		tui_log("run: pre-loop mode=" + std::to_string((int)m_mode));
 		while (!m_quit)
 		{
-			tui_log("run: loop mode=" + std::to_string((int)m_mode));
 			bool quit = false;
 			switch (m_mode)
 			{
@@ -867,10 +378,7 @@ private:
 			return {};
 		fs::path dir = fs::path(home) / ".config" / "kyl4conv";
 #endif
-		std::error_code ec;
-		fs::create_directories(dir, ec);
-		return (dir / L"config.txt").wstring();
-	}
+}
 
 	void load_config()
 	{
@@ -977,12 +485,7 @@ private:
 	// Hidden/system directories that are never useful conversion inputs and must
 	// not be listed in the browser (e.g. $RECYCLE.BIN at a drive root, $Recycle.Bin
 	// on older systems, System Volume Information). Comparison is case-insensitive
-	#ifdef _WIN32
-#define plat_wcsnicmp _wcsnicmp
-#else
-#define plat_wcsnicmp wcsncasecmp
-#endif
-// because Windows filenames are case-insensitive.
+	// because Windows filenames are case-insensitive.
 	static bool is_hidden_system_dir(const std::wstring& name)
 	{
 		if (name.size() == 12 && plat_wcsnicmp(name.c_str(), L"$RECYCLE.BIN", 12) == 0)
@@ -1214,7 +717,6 @@ private:
 
 	bool browse()
 	{
-		tui_log("browse: enter");
 		// Resize detection: conhost's buffer-size events are unreliable, so compare
 		// the polled console size against the last frame and redraw when it changed.
 		if (m_screen.width() != m_lastW || m_screen.height() != m_lastH)
@@ -1321,7 +823,6 @@ private:
 
 			if (m_help)
 				lines = help_lines();
-			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
@@ -1510,7 +1011,6 @@ private:
 
 			if (m_help)
 				lines = help_lines();
-			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			tui_log("options: drawn, waiting for key");
 
@@ -1665,12 +1165,11 @@ private:
 			KeyEvent k = try_key();
 			if (k.key == Key::Escape || (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q')))
 				status::g_cancel = true;
-			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2))
 			{
 				lastLog = std::chrono::steady_clock::now();
-				tui_log("live pid=" + std::to_string(plat_pid()) + " done=" + std::to_string(done) + " total=" + std::to_string(total) +
+				tui_log("live pid=" + std::to_string(((int)::getpid())) + " done=" + std::to_string(done) + " total=" + std::to_string(total) +
 				        " label=" + status::g_live.label);
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1743,9 +1242,8 @@ private:
 						uint64_t freeBytes = 0;
 						std::wstring vol = root;
 						if (vol.size() > 2 && vol.back() != L'\\') vol += L'\\';
-						if (!plat::free_space(vol, freeBytes))
-							freeBytes = 0;
-						lines.push_back(line_of(" Free     : ", status::c_dim(),
+						if (plat::free_space(vol, freeBytes))
+							lines.push_back(line_of(" Free     : ", status::c_dim(),
 								  fmt_size(freeBytes),
 								  est > freeBytes
 									? line_of("  ", status::c_red(), "NOT ENOUGH", status::c_reset())
@@ -1761,7 +1259,6 @@ private:
 				                      status::c_dim(), "  (sources removed after success)", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(), "Enter convert · Esc back · q quit", status::c_reset()));
-			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			tui_log("confirm: drawn (review), waiting for key");
 
@@ -1823,7 +1320,6 @@ private:
 		}
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
-			tui_log("browse: draw n=" + std::to_string(lines.size()));
 		m_screen.draw(lines);
 
 		KeyEvent k = read_key();
@@ -1847,8 +1343,7 @@ inline void print_console_state()
 #ifdef _WIN32
 #else
 	fprintf(stderr, "--- console state (POSIX) ---\n");
-	fprintf(stderr, "g_isTty          : %d\n", (int)status::g_isTty);
-	fprintf(stderr, "g_useAnsi        : %d\n", (int)status::g_useAnsi);
+	fprintf(stderr, "g_isTty = %d g_useAnsi = %d\n", (int)status::g_isTty, (int)status::g_useAnsi);
 #endif
 }
 
@@ -1856,37 +1351,6 @@ inline void print_console_state()
 // fall back to the CLI), 3 on an internal error (message already printed).
 // `convert` performs the actual conversion for one input;
 // the bool is the delete-source flag (the callback removes the source on success).
-#ifdef _WIN32
-#else
-struct RawConsole
-{
-	termios saved_{};
-	bool ok_ = false;
-	RawConsole()
-	{
-		if (::tcgetattr(0, &saved_) == 0)
-		{
-			termios ti = saved_;
-			ti.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-			ti.c_cc[VMIN] = 1;
-			ti.c_cc[VTIME] = 0;
-			ok_ = (::tcsetattr(0, TCSANOW, &ti) == 0);
-			std::fputs("\x1b[?25l", stdout);
-			std::fflush(stdout);
-		}
-	}
-	~RawConsole()
-	{
-		if (ok_)
-		{
-			::tcsetattr(0, TCSANOW, &saved_);
-			std::fputs("\x1b[?25h", stdout);
-			std::fflush(stdout);
-		}
-	}
-};
-#endif
-
 inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 {
 #ifdef _WIN32
@@ -1906,16 +1370,10 @@ inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> con
 #endif
 	if (!status::g_isTty || !status::g_useAnsi)
 		return 100;
-#ifdef _WIN32
-#else
-	RawConsole raw;
-	(void)raw;
-#endif
 	// Catch SEH exceptions (access violations, etc.) that C++ catch(...) does not
 	// catch on MinGW: log them, leave the alt screen, and report.
 	#ifdef _WIN32
-	SetUnhandledExceptionFilter(tui_unhandled_filter);
-#else
+	SetUnhandledExceptionFilter(tui_unhandled_filter);#else
 	(void)0;
 #endif
 	tui_log("=== tui_app::run ===");
