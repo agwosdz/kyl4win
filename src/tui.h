@@ -32,7 +32,10 @@
 
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "console.h"
 
 #include <algorithm>
 #include <chrono>
@@ -299,30 +302,14 @@ private:
 	// Current console width in columns (fallback 80).
 	static int consoleWidth()
 	{
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-		{
-			int w = info.srWindow.Right - info.srWindow.Left + 1;
-			if (w >= 20)
-				return w;
-		}
-		return 80;
-	}
+		return console::width();
+}
 
 	// Current console height in rows (fallback 24).
 	static int consoleHeight()
 	{
-		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-		{
-			int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
-			if (hgt >= 8)
-				return hgt;
-		}
-		return 24;
-	}
+		return console::height();
+}
 
 	// ---- state ---------------------------------------------------------------
 
