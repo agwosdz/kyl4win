@@ -379,6 +379,9 @@ private:
 			return {};
 		fs::path dir = fs::path(home) / ".config" / "kyl4conv";
 #endif
+		std::error_code ec;
+		fs::create_directories(dir, ec);
+		return (dir / "config.txt").wstring();
 }
 
 	void load_config()

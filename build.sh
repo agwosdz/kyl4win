@@ -29,6 +29,17 @@ if [ -z "$KYL4_SKIP_DEPS" ]; then
 	fi
 fi
 
+# Local zarchive deltas (kVersionKYL4, overflow fix, lz4 reader path, name fixes).
+# The patch is CRLF; the submodule tree is LF, so strip CR before applying.
+if [ -f third_party/zarchive/CMakeLists.txt ]; then
+	( cd third_party/zarchive \
+	  && sed -i 's/\r$//' include/zarchive/zarchivecommon.h include/zarchive/zarchivereader.h src/zarchivereader.cpp \
+	  && { sed 's/\r$//' ../../patches/zarchive.patch > /tmp/zap.patch \
+	       && { patch -p1 -R -s --dry-run < /tmp/zap.patch \
+	            && patch -p1 -R -s < /tmp/zap.patch \
+	            || patch -p1 -s < /tmp/zap.patch ; } ; } )
+fi
+
 # miniz.h includes miniz_export.h, which upstream miniz lacks; seed the stub.
 if [ ! -f third_party/miniz/miniz_export.h ]; then
 	cp patches/miniz_export.h third_party/miniz/miniz_export.h
