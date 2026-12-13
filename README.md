@@ -35,7 +35,8 @@ Options are recognized anywhere on the command line.
 |---|---|
 | `hc_level=N` | LZ4-HC compression level `2..12` (default `6`; higher = better ratio, slower). Out of range = error. |
 | `threads=N\|auto` | Compression threads (default: all hardware threads). |
-| `--no-verify` | Skip the input SHA-256 integrity check and the per-block round-trip verification. |
+| `--verify` | Enable the input SHA-256 integrity check and per-block round-trip verification (default OFF). |
+| `--no-verify` | Same as the default; kept for compatibility. |
 | `--no-space-check` | Skip the pre-conversion free-space check. |
 | `--tui` | Without arguments: interactive full-screen TUI (browser → options → confirm → live progress → results). With an input: full-screen progress dashboard. Inactive when stdout is not a console. |
 
@@ -62,9 +63,9 @@ files), the compressed size estimated (0.75× prudent ratio plus fixed archive o
 compared with free space on the output volume: abort before any work if clearly insufficient,
 warn within 10%.
 
-**Safety:** every `.zar` input is SHA-256 verified before conversion; every LZ4-HC block is
-decompressed and compared byte-for-byte before being written (both disableable with
-`--no-verify`). On error the partial output is closed and deleted.
+**Safety:** verification is opt-in (`--verify`): every `.zar` input is SHA-256 verified
+before conversion and every LZ4-HC block is decompressed and compared byte-for-byte before
+being written. Default OFF for speed; `--no-verify` remains as an explicit no-op. On error the partial output is closed and deleted.
 
 ## `.pkg` (PS5 debug package) direct conversion
 

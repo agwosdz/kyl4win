@@ -593,7 +593,7 @@ private:
 	bool m_selectMode = false;            // true once >=1 item is toggled in
 	int m_level = 6;
 	int m_threads = 0;      // 0 = auto (hardware concurrency)
-	bool m_verify = true;
+	bool m_verify = false; // verify is opt-in (matches the CLI default)
 	bool m_deleteSource = false; // delete each source after a successful conversion
 	size_t m_optFocus = 0;  // 0=hc_level 1=threads 2=verify 3=delete-source
 	bool m_pendingConvert = false; // set by the S key: start conversion without review
@@ -917,6 +917,8 @@ private:
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
+			tui_log("browse: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch) +
+			        " cursor=" + std::to_string(m_cursor) + " entries=" + std::to_string(m_entries.size()));
 			if (m_help)
 			{
 				m_help = false;
@@ -1221,7 +1223,7 @@ private:
 			if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2))
 			{
 				lastLog = std::chrono::steady_clock::now();
-				tui_log("live: done=" + std::to_string(done) + " total=" + std::to_string(total) +
+				tui_log("live pid=" + std::to_string(GetCurrentProcessId()) + " done=" + std::to_string(done) + " total=" + std::to_string(total) +
 				        " label=" + status::g_live.label);
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1392,6 +1394,16 @@ inline void print_console_state()
 // the bool is the delete-source flag (the callback removes the source on success).
 inline int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 {
+	{
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		DWORD cm = 0;
+		BOOL ok = GetConsoleMode(h, &cm);
+		tui_log("run: isTty=" + std::to_string((int)status::g_isTty) +
+		        " useAnsi=" + std::to_string((int)status::g_useAnsi) +
+		        " outh=" + std::to_string((uintptr_t)h) +
+		        " gcm=" + std::to_string((int)ok) + " mode=0x" + std::to_string(cm) +
+		        " err=" + std::to_string(GetLastError()));
+	}
 	if (!status::g_isTty || !status::g_useAnsi)
 		return 100;
 	// Catch SEH exceptions (access violations, etc.) that C++ catch(...) does not
