@@ -15,17 +15,26 @@ if not "%KYL4_SKIP_DEPS%"=="1" (
 	where git >nul 2>nul
 	if errorlevel 1 (
 		echo note: git not on PATH - skipping dependency fetch, verifying existing trees only
+	) else if exist "%ROOT%.gitmodules" (
+		rem GitHub clone: the submodules are authoritative. --force resets each to
+		rem its pinned commit, wiping local deltas; they are re-applied below.
+		echo dep: initializing submodules
+		git -C "%ROOT%." submodule update --init --force
+		if errorlevel 1 (
+			echo error: submodule update failed
+			set "DEP_FAIL=1"
+		)
 	) else (
-		if exist "%ROOT%.gitmodules" git -C "%ROOT%." submodule update --init third_party/lz4 third_party/zstd third_party/miniz third_party/zarchive third_party/Packwright >nul 2>nul
+		rem Source distribution without .git: clone each dependency at its pinned ref.
 		call :fetch_dep lz4 https://github.com/lz4/lz4.git v1.11.1 aa4647fad575d01a874aaaadcdbe8e6a40e072f5 "%ROOT%third_party\lz4" "%ROOT%third_party\lz4\lib\lz4.h" "LZ4_VERSION_MINOR   11"
 		call :fetch_dep zstd https://github.com/facebook/zstd.git v1.5.7 f8745da6ff1ad1e7bab384bd1f9d742439278e99 "%ROOT%third_party\zstd" "%ROOT%third_party\zstd\lib\zstd.h" "ZSTD_VERSION_RELEASE  7"
 		call :fetch_dep miniz https://github.com/richgel999/miniz.git 3.1.2 77d0dce8627735138c51770d1799a1ef48f2117d "%ROOT%third_party\miniz" "%ROOT%third_party\miniz\miniz.h" "miniz.c 3.1.2"
-		rem miniz 3.1.2 generates miniz_export.h via CMake/amalgamate; our build compiles
-		rem the sources directly, so seed the 4-line stub when the clone lacks it.
-		if not exist "%ROOT%third_party\miniz\miniz_export.h" copy /y "%ROOT%patches\miniz_export.h" "%ROOT%third_party\miniz\miniz_export.h" >nul
 		call :fetch_dep Packwright https://github.com/itsmemac/Packwright.git v1.5.3 216d0b18968a1642db8bad326b2da3666bda6455 "%ROOT%third_party\Packwright" "%ROOT%third_party\Packwright\release-notes\1.5.3.md" "Changed"
-		call :fetch_zarchive
 	)
+	rem miniz 3.1.2 generates miniz_export.h via CMake/amalgamate; our build compiles
+	rem the sources directly, so seed the 4-line stub when the tree lacks it.
+	if not exist "%ROOT%third_party\miniz\miniz_export.h" copy /y "%ROOT%patches\miniz_export.h" "%ROOT%third_party\miniz\miniz_export.h" >nul
+	call :fetch_zarchive
 )
 if "%DEP_FAIL%"=="1" (
 	echo error: third-party dependency check failed
