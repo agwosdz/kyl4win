@@ -2719,6 +2719,35 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		return 1;
 	}
 	::plat::close(pkgFile);
+
+	// Invalid-package guard: re-read the finished archive and check its integrity
+	// hash. A package whose outer PFS or inner image decodes badly can still produce
+	// a structurally complete but corrupt archive; never leave that behind silently.
+	{
+		plat::Handle vh = plat::open_ro(outPath);
+		if (vh == plat::kInvalid)
+		{
+			status::fail("Cannot re-open output for integrity check: " + wide_to_utf8(outPath));
+			out.abort_and_delete();
+			return 1;
+		}
+		uint64_t vsize = 0;
+		bool vok = plat::file_size(vh, vsize) && vsize >= (uint64_t)sizeof(Footer);
+		Footer vf{};
+		if (vok)
+			vok = plat::read_at(vh, &vf, sizeof(vf), vsize - sizeof(Footer));
+		bool valid = vok && vf.magic == Footer::kMagic &&
+		            verify_zar_integrity(vh, vf, vsize);
+		plat::close(vh);
+		if (!valid)
+		{
+			status::fail("Produced archive failed its integrity check (invalid package content); "
+			            "deleted " + wide_to_utf8(outPath));
+			out.abort_and_delete();
+			return 1;
+		}
+	}
+
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
 	char buf[256];
