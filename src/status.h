@@ -62,9 +62,18 @@ struct LiveProgress
 	std::atomic<uint64_t> done{0};
 	std::atomic<uint64_t> total{0};
 	std::atomic<bool> active{false};
+	std::atomic<size_t> item{0};   // 1-based index of the queue item in flight
+	std::atomic<size_t> items{0};  // total queue length
+	std::atomic<size_t> doneItems{0}; // queue items finished
 	std::string label;
 };
 inline LiveProgress g_live;
+
+// Cancellation: the TUI sets g_cancel; the engine checks it in the single
+// choke point every pack loop goes through (WinOutWriter::write_hashed) and
+// records g_cancelled so the Results screen can say CANCELLED.
+inline std::atomic<bool> g_cancel{false};
+inline std::atomic<bool> g_cancelled{false};
 
 // ---- phase / status lines ----------------------------------------------------
 

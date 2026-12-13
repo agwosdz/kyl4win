@@ -43,10 +43,16 @@ Options are recognized anywhere on the command line.
 ### TUI features
 
 - **Browser** with drive selector bar (1-9 / Left-Right), directories first, sizes and type
-  tags, `/` type-to-filter, Space multi-select for batch conversion, mouse wheel and
-  click/double-click, and a `?` key-help overlay.
+  tags, `/` type-to-filter, `T` type filter, `o` sort cycle, `H` hidden toggle, `c` clear
+  selection, Home/End/PageUp/PageDown, Space multi-select for batch conversion, mouse wheel
+  and click/double-click, and a `?` key-help overlay.
 - **Live conversion progress inside the TUI**: conversions run on a worker thread while the
-  frame shows the phase, bar, throughput and ETA — the alternate screen is never left.
+  frame shows the phase, bar, throughput, ETA and queue position (item i/N) — the alternate
+  screen is never left. Esc or q cancels mid-run; the Results screen reports CANCELLED.
+- **Confirm screen** shows the raw size, the prudent compressed estimate and the free space
+  on the output volume before you start.
+- **Persistence**: options and the last selection queue survive between runs
+  (`%APPDATA%\kyl4conv\config.txt`).
 - **Results** per input: status, original size, resolved archive, its size and ratio.
 | `--batch <in1> <in2> ...` | Convert many inputs in one run. |
 | `--help`, `-h`, `/?` | Usage. |
