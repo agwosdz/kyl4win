@@ -82,28 +82,32 @@ static uint32_t decode_utf8(const char* p, size_t len)
 
 inline int console::width()
 {
-	CONSOLE_SCREEN_BUFFER_INFO info;
-	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-	if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-	{
-		int w = info.srWindow.Right - info.srWindow.Left + 1;
-		if (w >= 20)
-			return w;
-	}
-	return 80;
+
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
+		{
+			int w = info.srWindow.Right - info.srWindow.Left + 1;
+			if (w >= 20)
+				return w;
+		}
+		return 80;
+	
 }
 
 inline int console::height()
 {
-	CONSOLE_SCREEN_BUFFER_INFO info;
-	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-	if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
-	{
-		int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
-		if (hgt >= 8)
-			return hgt;
-	}
-	return 24;
+
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
+		{
+			int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
+			if (hgt >= 8)
+				return hgt;
+		}
+		return 24;
+	
 }
 
 inline void console::enter()
@@ -125,117 +129,185 @@ inline void console::exit()
 // the window, so no VT repaint race), then nudge a repaint.
 inline void console::draw(const std::vector<std::string>& lines)
 {
-	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-	if (h == INVALID_HANDLE_VALUE)
-		return;
-	CONSOLE_SCREEN_BUFFER_INFO info;
-	if (!GetConsoleScreenBufferInfo(h, &info))
-		return;
-	int w = info.srWindow.Right - info.srWindow.Left + 1;
-	int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
-	if (w < 20) w = 80;
-	if (hgt < 8) hgt = 24;
-	WORD defAttr = info.wAttributes;
-	std::vector<WCHAR> chars((size_t)w * (size_t)hgt, L' ');
-	std::vector<WORD> attrs((size_t)w * (size_t)hgt, defAttr);
-	WORD curAttr = defAttr;
-	int used = 0;
-	for (; used < hgt && used < (int)lines.size(); ++used)
-	{
-		const std::string& s = lines[used];
-		size_t col = 0, i = 0;
-		while (i < s.size() && col < (size_t)w)
+
+		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (!GetConsoleScreenBufferInfo(h, &info))
+			return;
+
+		int w = info.srWindow.Right - info.srWindow.Left + 1;
+		int hgt = info.srWindow.Bottom - info.srWindow.Top + 1;
+		if (w < 20) w = 80;
+		if (hgt < 8) hgt = 24;
+
+		// Default attributes for this frame.
+		WORD defAttr = info.wAttributes;
+		WORD curAttr = defAttr;
+
+		// Row 0 of the visible window.
+		COORD origin = {info.srWindow.Left, info.srWindow.Top};
+		std::vector<WCHAR> chars((size_t)w * (size_t)hgt, L' ');
+		std::vector<WORD> attrs((size_t)w * (size_t)hgt, defAttr);
+
+		int used = 0;
+		for (; used < hgt && used < (int)lines.size(); ++used)
 		{
-			unsigned char c = (unsigned char)s[i];
-			if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
+			const std::string& s = lines[used];
+			size_t col = 0;   // visible columns written so far
+			size_t i = 0;
+			while (i < s.size() && col < (size_t)w)
 			{
-				i += 2;
-				std::string params;
-				while (i < s.size() && s[i] < 0x40) params.push_back(s[i++]);
-				if (i < s.size()) { char fin = s[i++]; apply_sgr(params, fin, curAttr, defAttr); }
-				continue;
+				unsigned char c = static_cast<unsigned char>(s[i]);
+				if (c == 0x1b && i + 1 < s.size() && s[i + 1] == '[')
+				{
+					// Parse the CSI sequence: parameters then a final byte.
+					i += 2;
+					std::string params;
+					while (i < s.size() && s[i] < 0x40)
+					{
+						params.push_back(s[i]);
+						++i;
+					}
+					if (i < s.size())
+					{
+						char fin = s[i];
+						++i;
+						apply_sgr(params, fin, curAttr, defAttr);
+					}
+					continue;
+				}
+				// One codepoint -> one column (UTF-8 decoded).
+				size_t seqLen = 1;
+				if ((c & 0xE0) == 0xC0) seqLen = 2;
+				else if ((c & 0xF0) == 0xE0) seqLen = 3;
+				else if ((c & 0xF8) == 0xF0) seqLen = 4;
+				if (i + seqLen > s.size())
+					break; // truncated sequence: drop it
+				WCHAR ch = decode_utf8(s.data() + i, seqLen);
+				if (ch != 0)
+				{
+					size_t idx = (size_t)used * (size_t)w + col;
+					chars[idx] = ch;
+					attrs[idx] = curAttr;
+				}
+				++col;
+				i += seqLen;
 			}
-			size_t seqLen = 1;
-			if ((c & 0xE0) == 0xC0) seqLen = 2;
-			else if ((c & 0xF0) == 0xE0) seqLen = 3;
-			else if ((c & 0xF8) == 0xF0) seqLen = 4;
-			if (i + seqLen > s.size()) break;
-			WCHAR ch = decode_utf8(s.data() + i, seqLen);
-			if (ch != 0)
-			{
-				size_t idx = (size_t)used * (size_t)w + col;
-				chars[idx] = ch;
-				attrs[idx] = curAttr;
-			}
-			++col;
-			i += seqLen;
+			// Remaining columns on this row keep the default attr (spaces).
 		}
-	}
-	DWORD written = 0, nattr = 0;
-	COORD origin = {info.srWindow.Left, info.srWindow.Top};
-	WriteConsoleOutputCharacterW(h, chars.data(), (DWORD)chars.size(), origin, &written);
-	WriteConsoleOutputAttribute(h, attrs.data(), (DWORD)attrs.size(), origin, &nattr);
+
+		DWORD written = 0;
+		DWORD nattr = 0;
+		WriteConsoleOutputCharacterW(h, chars.data(), (DWORD)chars.size(), origin, &written);
+		WriteConsoleOutputAttribute(h, attrs.data(), (DWORD)attrs.size(), origin, &nattr);
+
+		// Force the terminal window to repaint from the screen buffer.
+		std::fflush(stdout);
+	
 }
 
 inline console::KeyEvent console::read_key()
 {
+
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
 	for (;;)
 	{
 		INPUT_RECORD ir;
 		DWORD n = 0;
-		if (!ReadConsoleInputW(hin, &ir, 1, &n))
+		if (!::ReadConsoleInputW(hin, &ir, 1, &n))
 		{
-			Sleep(50);
+			// stdin is not a console (piped/redirected): do not spin — yield and
+			// report None so callers can decide (the app exits on repeated None).
+			::Sleep(50);
 			return {Key::None, 0};
 		}
+		// Resize events are SKIPPED here: conhost emits one per repaint, so
+		// returning them as keys buries real input under a flood. Resizes are
+		// detected by polling the console size in the frame loops instead.
 		if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT)
-			continue; // resize flood: detected by polling size instead
+			continue;
 		if (ir.EventType == MOUSE_EVENT)
 		{
-			MOUSE_EVENT_RECORD m = ir.Event.MouseEvent;
-			if (m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED)
-				return {Key::Click, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
+			const MOUSE_EVENT_RECORD& m = ir.Event.MouseEvent;
+			if (m.dwEventFlags & MOUSE_WHEELED)
+				return ((int)m.dwButtonState & 0xFFFF) > 0 ? KeyEvent{Key::Up, 0, 0, 0}
+				                                           : KeyEvent{Key::Down, 0, 0, 0};
+			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
+			    !(m.dwEventFlags & DOUBLE_CLICK))
+				return KeyEvent{Key::Click, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
+			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
+			    (m.dwEventFlags & DOUBLE_CLICK))
+				return KeyEvent{Key::Enter, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
 			continue;
 		}
-		if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
-			continue;
-		WORD vk = ir.Event.KeyEvent.wVirtualKeyCode;
-		WCHAR wc = ir.Event.KeyEvent.uChar.UnicodeChar;
-		if (vk == VK_UP) return {Key::Up, 0};
-		if (vk == VK_DOWN) return {Key::Down, 0};
-		if (vk == VK_LEFT) return {Key::Left, 0};
-		if (vk == VK_RIGHT) return {Key::Right, 0};
-		if (vk == VK_RETURN) return {Key::Enter, 0};
-		if (vk == VK_BACK) return {Key::Backspace, 0};
-		if (vk == VK_ESCAPE) return {Key::Escape, 0};
-		if (vk == VK_TAB) return {Key::Tab, 0};
-		if (vk == VK_HOME) return {Key::Home, 0};
-		if (vk == VK_END) return {Key::End, 0};
-		if (vk == VK_PRIOR) return {Key::PageUp, 0};
-		if (vk == VK_NEXT) return {Key::PageDown, 0};
-		if (wc) return {Key::Char, (uint32_t)wc};
+		if (ir.EventType != KEY_EVENT)
+			continue; // menu events: not input
+		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
+		if (!k.bKeyDown)
+			continue; // ignore key-up records
+
+		switch (k.wVirtualKeyCode)
+		{
+		case VK_UP:    return {Key::Up, 0};
+		case VK_DOWN:  return {Key::Down, 0};
+		case VK_LEFT:  return {Key::Left, 0};
+		case VK_RIGHT: return {Key::Right, 0};
+		case VK_RETURN: return {Key::Enter, 0};
+		case VK_BACK:  return {Key::Backspace, 0};
+		case VK_ESCAPE:return {Key::Escape, 0};
+		case VK_TAB:   return {Key::Tab, 0};
+		case VK_HOME:  return {Key::Home, 0};
+		case VK_END:   return {Key::End, 0};
+		case VK_PRIOR: return {Key::PageUp, 0};
+		case VK_NEXT:  return {Key::PageDown, 0};
+		}
+		wchar_t c = k.uChar.UnicodeChar;
+		if (c != 0)
+			return {Key::Char, static_cast<uint32_t>(c)};
 	}
+
 }
 
 inline console::KeyEvent console::try_key()
 {
+
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
 	INPUT_RECORD ir;
 	DWORD n = 0;
-	if (!PeekConsoleInputW(hin, &ir, 1, &n) || n == 0)
-		return {Key::None, 0};
-	ReadConsoleInputW(hin, &ir, 1, &n);
-	if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
-		return {Key::None, 0};
-	WORD vk = ir.Event.KeyEvent.wVirtualKeyCode;
-	WCHAR wc = ir.Event.KeyEvent.uChar.UnicodeChar;
-	if (vk == VK_UP) return {Key::Up, 0};
-	if (vk == VK_DOWN) return {Key::Down, 0};
-	if (vk == VK_ESCAPE) return {Key::Escape, 0};
-	if (wc == L'q' || wc == L'Q') return {Key::Escape, 0};
-	if (vk == VK_RETURN) return {Key::Enter, 0};
-	return {Key::None, 0};
+	if (!::PeekConsoleInputW(hin, &ir, 1, &n) || n == 0)
+		return {Key::None, 0, 0, 0};
+	if (ir.EventType != KEY_EVENT)
+	{
+		::ReadConsoleInputW(hin, &ir, 1, &n);
+		return {Key::None, 0, 0, 0};
+	}
+	const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
+	if (!k.bKeyDown)
+	{
+		::ReadConsoleInputW(hin, &ir, 1, &n);
+		return {Key::None, 0, 0, 0};
+	}
+	::ReadConsoleInputW(hin, &ir, 1, &n);
+	switch (k.wVirtualKeyCode)
+	{
+	case VK_UP:    return {Key::Up, 0, 0, 0};
+	case VK_DOWN:  return {Key::Down, 0, 0, 0};
+	case VK_LEFT:  return {Key::Left, 0, 0, 0};
+	case VK_RIGHT: return {Key::Right, 0, 0, 0};
+	case VK_RETURN:return {Key::Enter, 0, 0, 0};
+	case VK_BACK:  return {Key::Backspace, 0, 0, 0};
+	case VK_ESCAPE:return {Key::Escape, 0, 0, 0};
+	case VK_TAB:   return {Key::Tab, 0, 0, 0};
+	case VK_HOME:  return {Key::Home, 0, 0, 0};
+	case VK_END:   return {Key::End, 0, 0, 0};
+	}
+	wchar_t c = k.uChar.UnicodeChar;
+	if (c != 0)
+		return {Key::Char, (uint32_t)c, 0, 0};
+	return {Key::None, 0, 0, 0};
+
 }
 
 inline console::Raw::Raw()
@@ -243,7 +315,11 @@ inline console::Raw::Raw()
 	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
 	DWORD mode = 0;
 	if (GetConsoleMode(hin, &mode))
-		SetConsoleMode(hin, (mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE)) | ENABLE_MOUSE_INPUT);
+	{
+		DWORD cleared = (mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE)) | ENABLE_MOUSE_INPUT;
+		if (cleared != mode)
+			SetConsoleMode(hin, cleared);
+	}
 	enter();
 }
 
