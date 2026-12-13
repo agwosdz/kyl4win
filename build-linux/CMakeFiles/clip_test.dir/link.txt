@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/clip_test.dir/tests/clip_test.cpp.o -o clip_test 

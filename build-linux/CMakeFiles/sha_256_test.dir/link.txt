@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/sha_256_test.dir/tests/sha_256_test.cpp.o -o sha_256_test  libzarchive.a zstd/lib/libzstd.a libkyty_lz4.a 

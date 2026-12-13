@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-#include <windows.h>
+#include "platform.h"
 
 #include "exfat.h"      // for exfat::ImageSource
 #include "miniz.h"      // for mz_uncompress (zlib inflate)
@@ -129,7 +129,7 @@ public:
 	exfat::ImageSource* AsExfatSource(std::string* err);
 
 private:
-	HANDLE m_file = INVALID_HANDLE_VALUE;
+	plat::Handle m_file = plat::kInvalid;
 	uint64_t m_imageSize = 0;               // total image size in bytes (from ndblock * blockSize)
 	PfsHeader m_pfs;
 	PfscHeader m_pfsc;
@@ -159,25 +159,24 @@ private:
 inline bool Reader::Open(const std::wstring& path, std::string* err)
 {
 	Close();
-	m_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-	if (m_file == INVALID_HANDLE_VALUE)
+	m_file = plat::open_ro(path);
+	if (m_file == plat::kInvalid)
 	{
 		if (err)
-			*err = "cannot open FFPFSC file (Win32 error " + std::to_string(GetLastError()) + ")";
+			*err = "cannot open FFPFSC file (" + plat::err_str(plat::last_error()) + ")";
 		return false;
 	}
 	// Record the actual file size so every computed offset can be bounds-checked.
-	LARGE_INTEGER sz{};
-	if (::GetFileSizeEx(m_file, &sz))
+	uint64_t sz64 = 0;
+	if (plat::file_size(m_file, sz64))
 	{
-		if (sz.QuadPart <= 0)
+		if (sz64 == 0)
 		{
 			if (err) *err = "image file is empty";
 			Close();
 			return false;
 		}
-		m_imageSize = (uint64_t)sz.QuadPart;
+		m_imageSize = (uint64_t)sz64;
 	}
 	if (!ParsePfsHeader(err))
 	{
@@ -220,39 +219,18 @@ inline bool Reader::Open(const std::wstring& path, std::string* err)
 inline void Reader::Close()
 {
 	m_source.reset();
-	if (m_file != INVALID_HANDLE_VALUE)
-		CloseHandle(m_file);
-	m_file = INVALID_HANDLE_VALUE;
+	if (m_file != plat::kInvalid)
+		plat::close(m_file);
+	m_file = plat::kInvalid;
 	m_open = false;
 	m_offsets.clear();
 }
 
 // Read n bytes at an absolute file offset.
-static bool ReadAtFile(HANDLE h, uint64_t off, void* buf, size_t n)
+static bool ReadAtFile(plat::Handle h, uint64_t off, void* buf, size_t n)
 {
-	OVERLAPPED ov{};
-	ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
-	ov.OffsetHigh = (DWORD)(off >> 32);
-	uint8_t* p = static_cast<uint8_t*>(buf);
-	size_t left = n;
-	while (left > 0)
-	{
-		DWORD chunk = (DWORD)((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
-		DWORD got = 0;
-		if (!::ReadFile(h, p, chunk, &got, &ov))
-			return false;
-		if (got == 0)
-			return false;
-		p += got;
-		left -= got;
-		ov.Offset += got;
-		if (ov.Offset > 0xFFFFFFFFu)
-		{
-			ov.OffsetHigh++;
-			ov.Offset &= 0xFFFFFFFFu;
-		}
-	}
-	return true;
+	return plat::read_at(h, buf, n, off);
+
 }
 
 inline bool Reader::ParsePfsHeader(std::string* err)

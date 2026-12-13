@@ -8,16 +8,25 @@
 
 #include "zarchive/zarchivereader.h"
 
+#include "platform.h"
 #include "sha_256.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+typedef wchar_t* LPWSTR;
+#define LocalFree(p) ((void)(p))
+#endif
+#ifdef _WIN32
 #include <shellapi.h>
+#endif
 
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include "platform.h"
 #include <string>
 #include <vector>
 
@@ -26,6 +35,7 @@ using namespace _ZARCHIVE;
 
 static std::string wide_to_utf8(std::wstring_view w)
 {
+#ifdef _WIN32
 	if (w.empty())
 		return {};
 	int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -34,6 +44,9 @@ static std::string wide_to_utf8(std::wstring_view w)
 	std::string out((size_t)len, '\0');
 	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
 	return out;
+#else
+	return plat::w2u8v(w);
+#endif
 }
 
 // Read a ZArchive's footer and verify its SHA-256 integrity hash, replicating the
@@ -170,17 +183,27 @@ static void collect_zar_files(ZArchiveReader* r, ZArchiveNodeHandle dir, const s
 	}
 }
 
-int main()
+int main(int argc, char** argv)
 {
+#ifdef _WIN32
 	SetConsoleOutputCP(CP_UTF8);
 	int wargc = 0;
 	LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
 	if (!wargv)
 		return 1;
+#else
+	std::vector<std::wstring> wargvV;
+	for (int i = 1; i < argc; ++i)
+		wargvV.push_back(plat::u82w(argv[i]));
+	LPWSTR* wargv = wargvV.empty() ? nullptr : reinterpret_cast<LPWSTR*>(wargvV.data());
+	int wargc = (int)wargvV.size();
+#endif
 	if (wargc < 3)
 	{
 		fprintf(stderr, "usage:\n  kyl4-ztest <a.zar> <b.zar> [file1 ...]\n  kyl4-ztest --verify-dir <folder> <archive.zar>\n");
+#ifdef _WIN32
 		LocalFree(wargv);
+#endif
 		return 2;
 	}
 

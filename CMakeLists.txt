@@ -111,11 +111,17 @@ target_link_libraries(zarchive_cli PRIVATE zarchive)
 # Standalone tests (not part of the shipped binaries).
 add_executable(pkg_crypto_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pkg_crypto_test.cpp")
 target_include_directories(pkg_crypto_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(pkg_crypto_test PRIVATE bcrypt)
+if(WIN32)
+	target_link_libraries(pkg_crypto_test PRIVATE bcrypt)
+else()
+	target_link_libraries(pkg_crypto_test PRIVATE crypto)
+endif()
 
 add_executable(tui_demo "${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_demo.cpp")
 target_include_directories(tui_demo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(tui_demo PRIVATE kernel32)
+if(WIN32)
+	target_link_libraries(tui_demo PRIVATE kernel32)
+endif()
 
 add_executable(clip_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/clip_test.cpp")
 

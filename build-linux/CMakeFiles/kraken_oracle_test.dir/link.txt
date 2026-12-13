@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/kraken_oracle_test.dir/tests/kraken_oracle_test.cpp.o -o kraken_oracle_test 

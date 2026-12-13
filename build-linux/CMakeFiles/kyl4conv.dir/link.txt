@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/kyl4conv.dir/src/kyl4conv.cpp.o -o kyl4conv  libzarchive.a zstd/lib/libzstd.a libkyty_lz4.a libkyty_miniz.a 

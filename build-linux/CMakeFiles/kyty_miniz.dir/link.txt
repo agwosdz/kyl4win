@@ -1,0 +1,2 @@
+/usr/bin/ar qc libkyty_miniz.a CMakeFiles/kyty_miniz.dir/third_party/miniz/miniz.c.o CMakeFiles/kyty_miniz.dir/third_party/miniz/miniz_tdef.c.o CMakeFiles/kyty_miniz.dir/third_party/miniz/miniz_tinfl.c.o CMakeFiles/kyty_miniz.dir/third_party/miniz/miniz_zip.c.o
+/usr/bin/ranlib libkyty_miniz.a

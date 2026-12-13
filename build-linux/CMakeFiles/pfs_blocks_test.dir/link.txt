@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/pfs_blocks_test.dir/tests/pfs_blocks_test.cpp.o -o pfs_blocks_test 

@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include <windows.h>
+#include "platform.h"
 
 namespace exfat
 {
@@ -118,38 +118,16 @@ public:
 class FileImageSource : public ImageSource
 {
 public:
-	explicit FileImageSource(HANDLE h) : m_file(h) {}
+	explicit FileImageSource(plat::Handle h) : m_file(h) {}
 	bool ReadAt(uint64_t byteOffset, void* buf, size_t n) override
 	{
-		if (m_file == INVALID_HANDLE_VALUE)
+		if (m_file == plat::kInvalid)
 			return false;
-		OVERLAPPED ov{};
-		ov.Offset = (DWORD)(byteOffset & 0xFFFFFFFFull);
-		ov.OffsetHigh = (DWORD)(byteOffset >> 32);
-		uint8_t* p = static_cast<uint8_t*>(buf);
-		size_t left = n;
-		while (left > 0)
-		{
-			DWORD chunk = (DWORD)((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
-			DWORD got = 0;
-			if (!::ReadFile(m_file, p, chunk, &got, &ov))
-				return false;
-			if (got == 0)
-				return false; // unexpected EOF
-			p += got;
-			left -= got;
-			ov.Offset += got;
-			if (ov.Offset > 0xFFFFFFFFu)
-			{
-				ov.OffsetHigh++;
-				ov.Offset &= 0xFFFFFFFFu;
-			}
-		}
-		return true;
+		return plat::read_at(m_file, buf, n, byteOffset);
 	}
 
 private:
-	HANDLE m_file;
+	plat::Handle m_file;
 };
 
 // ---- the reader ---------------------------------------------------------------
@@ -189,7 +167,7 @@ public:
 	uint64_t FileCount() const { return m_fileCount; }
 
 private:
-	HANDLE m_file = INVALID_HANDLE_VALUE; // owned only when opened from a path
+	plat::Handle m_file = plat::kInvalid; // owned only when opened from a path
 	std::unique_ptr<FileImageSource> m_ownedSource;
 	ImageSource* m_source = nullptr;      // active image source (file or decoded)
 	BootSector m_boot;
@@ -234,12 +212,11 @@ inline bool Reader::ReadAt(uint64_t byteOffset, void* buf, size_t n)
 inline bool Reader::Open(const std::wstring& path, std::string* err)
 {
 	Close();
-	m_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-	if (m_file == INVALID_HANDLE_VALUE)
+	m_file = plat::open_ro(path);
+	if (m_file == plat::kInvalid)
 	{
 		if (err)
-			*err = "cannot open image file (Win32 error " + std::to_string(GetLastError()) + ")";
+			*err = "cannot open image file (" + plat::err_str(plat::last_error()) + ")";
 		return false;
 	}
 	m_ownedSource = std::make_unique<FileImageSource>(m_file);
@@ -272,9 +249,9 @@ inline bool Reader::OpenSourceImpl(std::string* err)
 
 inline void Reader::Close()
 {
-	if (m_file != INVALID_HANDLE_VALUE)
-		CloseHandle(m_file);
-	m_file = INVALID_HANDLE_VALUE;
+	if (m_file != plat::kInvalid)
+		plat::close(m_file);
+	m_file = plat::kInvalid;
 	m_ownedSource.reset();
 	m_source = nullptr;
 	m_open = false;

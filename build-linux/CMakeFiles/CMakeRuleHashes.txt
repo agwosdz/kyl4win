@@ -1,0 +1,3 @@
+# Hashes of file build rules.
+a3f301e88ade25760e62e3dd470abc1a zstd/CMakeFiles/clean-all
+7ba4a42364caca1af0ba742a222fc0bc zstd/lib/CMakeFiles/uninstall

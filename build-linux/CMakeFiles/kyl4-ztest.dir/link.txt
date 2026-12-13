@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG "CMakeFiles/kyl4-ztest.dir/src/ztest.cpp.o" -o kyl4-ztest  libzarchive.a zstd/lib/libzstd.a libkyty_lz4.a 

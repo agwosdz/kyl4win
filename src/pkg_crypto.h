@@ -40,8 +40,14 @@
 #ifndef NTDDI_VERSION
 #define NTDDI_VERSION 0x0A00000E // NTDDI_WIN11_ZN — needed for the SHA3 handles
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <cstring>
+#endif
 
 // NT_SUCCESS is not pulled in by windows.h/bcrypt.h on all toolchains; define it if absent.
 #ifndef NT_SUCCESS
@@ -59,6 +65,8 @@ namespace pkgcrypto
 {
 
 // ---- status helpers --------------------------------------------------------------------
+
+#ifdef _WIN32
 
 // CNG NTSTATUS: NT_SUCCESS(status) is the standard check. Exposed for callers that want
 // to inspect failures; the functions below all return bool.
@@ -193,6 +201,132 @@ inline bool AesEcbEncryptBlock(const uint8_t key[16], const uint8_t in[16], uint
         return false;
     return aes.EncryptBlock(in, out);
 }
+
+#else
+
+// ---- POSIX: OpenSSL backends with identical signatures -------------------------
+
+inline bool Sha3_256(const uint8_t* data, size_t len, std::array<uint8_t, 32>& out)
+{
+    const EVP_MD* md = EVP_md5_sha1() ? EVP_get_digestbyname("SHA3-256") : nullptr;
+    if (!md)
+        return false;
+    unsigned int outLen = 0;
+    if (EVP_Digest(data, len, out.data(), &outLen, md, nullptr) != 1)
+        return false;
+    return outLen == out.size();
+}
+
+inline bool Sha3_256(const void* data, size_t len, std::array<uint8_t, 32>& out)
+{
+    return Sha3_256(static_cast<const uint8_t*>(data), len, out);
+}
+
+inline bool Sha3_256(const std::vector<uint8_t>& data, std::array<uint8_t, 32>& out)
+{
+    return Sha3_256(data.data(), data.size(), out);
+}
+
+inline bool HmacSha256(const uint8_t* key, size_t keyLen,
+                       const uint8_t* data, size_t dataLen,
+                       std::array<uint8_t, 32>& out)
+{
+    unsigned int outLen = 0;
+    const unsigned char* r = HMAC(EVP_sha256(), key, (int)keyLen, data, dataLen,
+                                  out.data(), &outLen);
+    return r != nullptr && outLen == out.size();
+}
+
+inline bool HmacSha256(const std::vector<uint8_t>& key,
+                       const std::vector<uint8_t>& data,
+                       std::array<uint8_t, 32>& out)
+{
+    return HmacSha256(key.data(), key.size(), data.data(), data.size(), out);
+}
+
+class AesEcb
+{
+public:
+    AesEcb() = default;
+    ~AesEcb() = default;
+    AesEcb(const AesEcb&) = delete;
+    AesEcb& operator=(const AesEcb&) = delete;
+
+    bool Open(const uint8_t* key16)
+    {
+        key_ = *reinterpret_cast<const std::array<uint8_t, 16>*>(key16);
+        open_ = true;
+        return true;
+    }
+
+    void Close() { open_ = false; }
+
+    bool IsOpen() const { return open_; }
+
+    bool EncryptBlock(const uint8_t in[16], uint8_t out[16]) const
+    {
+        return Block(in, out, 1);
+    }
+
+    bool DecryptBlock(const uint8_t in[16], uint8_t out[16]) const
+    {
+        return Block(in, out, 0);
+    }
+
+private:
+    bool Block(const uint8_t in[16], uint8_t out[16], int enc) const
+    {
+        if (!open_)
+            return false;
+        EVP_CIPHER_CTX* c = EVP_CIPHER_CTX_new();
+        if (!c)
+            return false;
+        const EVP_CIPHER* ci = EVP_get_cipherbyname("AES-128-ECB");
+        bool ok = ci && EVP_CipherInit_ex(c, ci, nullptr, key_.data(), nullptr, enc) == 1;
+        ok = ok && EVP_CIPHER_CTX_set_padding(c, 0) == 1;
+        int outLen = 0;
+        ok = ok && EVP_CipherUpdate(c, out, &outLen, in, 16) == 1 && outLen == 16;
+        EVP_CIPHER_CTX_free(c);
+        return ok;
+    }
+
+    std::array<uint8_t, 16> key_{};
+    bool open_ = false;
+};
+
+
+
+#endif
+
+// ---- 1b. SHA-256 (CNG on Win, OpenSSL on POSIX) ------------------------------------
+inline bool Sha256Raw(const uint8_t* data, size_t len, std::array<uint8_t, 32>& out)
+{
+#ifdef _WIN32
+	NTSTATUS s = ::BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+	                          const_cast<PUCHAR>(data), static_cast<ULONG>(len),
+	                          out.data(), 32);
+	return NT_SUCCESS(s);
+#else
+	const EVP_MD* md = EVP_get_digestbyname("SHA256");
+	if (!md)
+		return false;
+	unsigned int outLen = 0;
+	if (EVP_Digest(data, len, out.data(), &outLen, md, nullptr) != 1)
+		return false;
+	return outLen == 32;
+#endif
+}
+
+#ifdef _WIN32
+#else
+inline bool AesEcbEncryptBlock(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+	AesEcb aes;
+	if (!aes.Open(key))
+		return false;
+	return aes.EncryptBlock(in, out);
+}
+#endif
 
 // ---- 4. AES-128-XTS decryption over 4 KiB sectors ----------------------------------------
 //
@@ -359,9 +493,7 @@ inline bool DeriveEkpfs(const std::string& contentId, const std::string& passcod
     {
         // SHA-256 candidate: CNG SHA256 via BCryptHash. (PS5 uses SHA3; kept for the
         // dual-candidate probe the spec requires.)
-        NTSTATUS s = ::BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                                  indexBe, sizeof(indexBe), hIndex.data(), 32);
-        if (!NT_SUCCESS(s))
+        if (!Sha256Raw(indexBe, sizeof(indexBe), hIndex))
             return false;
     }
 
@@ -376,10 +508,7 @@ inline bool DeriveEkpfs(const std::string& contentId, const std::string& passcod
     }
     else
     {
-        NTSTATUS s = ::BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                                  cidPadded.data(), static_cast<ULONG>(cidPadded.size()),
-                                  hCid.data(), 32);
-        if (!NT_SUCCESS(s))
+        if (!Sha256Raw(cidPadded.data(), cidPadded.size(), hCid))
             return false;
     }
 
@@ -391,9 +520,7 @@ inline bool DeriveEkpfs(const std::string& contentId, const std::string& passcod
 
     if (useSha3)
         return Sha3_256(input.data(), input.size(), out);
-    NTSTATUS s = ::BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                              input.data(), static_cast<ULONG>(input.size()), out.data(), 32);
-    return NT_SUCCESS(s);
+    return Sha256Raw(input.data(), input.size(), out);
 }
 
 // ---- 6. XTS key ladder -------------------------------------------------------------------

@@ -1,0 +1,2 @@
+/usr/bin/ar qc libkyty_lz4.a CMakeFiles/kyty_lz4.dir/third_party/lz4/lib/lz4.c.o CMakeFiles/kyty_lz4.dir/third_party/lz4/lib/lz4hc.c.o
+/usr/bin/ranlib libkyty_lz4.a
