@@ -1,2 +1,0 @@
-/usr/bin/ar qc libzarchive.a CMakeFiles/zarchive.dir/third_party/zarchive/src/zarchivereader.cpp.o CMakeFiles/zarchive.dir/third_party/zarchive/src/zarchivewriter.cpp.o CMakeFiles/zarchive.dir/src/sha_256_sha32.c.o CMakeFiles/zarchive.dir/src/sha_256_sha32_ni.c.o
-/usr/bin/ranlib libzarchive.a

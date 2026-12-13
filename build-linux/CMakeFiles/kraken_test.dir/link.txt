@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/kraken_test.dir/tests/kraken_test.cpp.o -o kraken_test 

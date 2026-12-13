@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/zarchive_cli.dir/third_party/zarchive/src/main.cpp.o -o zarchive  libzarchive.a zstd/lib/libzstd.a libkyty_lz4.a 

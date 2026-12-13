@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/tui_demo.dir/tests/tui_demo.cpp.o -o tui_demo 
