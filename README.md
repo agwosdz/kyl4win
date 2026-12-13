@@ -37,7 +37,16 @@ Options are recognized anywhere on the command line.
 | `threads=N\|auto` | Compression threads (default: all hardware threads). |
 | `--no-verify` | Skip the input SHA-256 integrity check and the per-block round-trip verification. |
 | `--no-space-check` | Skip the pre-conversion free-space check. |
-| `--tui` | Without arguments: interactive full-screen TUI (browser → options → confirm → results). With an input: full-screen progress dashboard. Inactive when stdout is not a console. |
+| `--tui` | Without arguments: interactive full-screen TUI (browser → options → confirm → live progress → results). With an input: full-screen progress dashboard. Inactive when stdout is not a console. |
+
+### TUI features
+
+- **Browser** with drive selector bar (1-9 / Left-Right), directories first, sizes and type
+  tags, `/` type-to-filter, Space multi-select for batch conversion, mouse wheel and
+  click/double-click, and a `?` key-help overlay.
+- **Live conversion progress inside the TUI**: conversions run on a worker thread while the
+  frame shows the phase, bar, throughput and ETA — the alternate screen is never left.
+- **Results** per input: status, original size, resolved archive, its size and ratio.
 | `--batch <in1> <in2> ...` | Convert many inputs in one run. |
 | `--help`, `-h`, `/?` | Usage. |
 

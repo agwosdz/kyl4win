@@ -135,6 +135,20 @@ inline std::string fmt_duration(double seconds)
 	return buf;
 }
 
+// ---- live progress sink (interactive TUI) ------------------------------------
+//
+// When the interactive TUI runs conversions on a worker thread it draws its own
+// frame inside the alternate screen; the engine's Dashboard mirrors its progress
+// into these atomics so the TUI can render it without leaving the screen.
+struct LiveProgress
+{
+	std::atomic<uint64_t> done{0};
+	std::atomic<uint64_t> total{0};
+	std::atomic<bool> active{false};
+	std::string label;
+};
+inline LiveProgress g_live;
+
 // ---- live progress bar -------------------------------------------------------
 
 // Tracks a long-running operation and redraws a single-line progress bar in place.

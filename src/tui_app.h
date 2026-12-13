@@ -32,6 +32,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -108,12 +110,13 @@ LONG WINAPI tui_unhandled_filter(EXCEPTION_POINTERS* ep)
 
 // ---- keyboard -----------------------------------------------------------------
 
-enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, None };
+enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, Click, None };
 
 struct KeyEvent
 {
 	Key key = Key::None;
-	uint32_t ch = 0; // for Key::Char
+	uint32_t ch = 0;   // for Key::Char
+	int mx = 0, my = 0; // for Key::Click (console cell coordinates)
 };
 
 // Blocking read of one key press. Arrow keys / Enter / Esc / Backspace / Tab are
@@ -131,10 +134,27 @@ inline KeyEvent read_key()
 		if (!::ReadConsoleInputW(hin, &ir, 1, &n))
 		{
 			tui_log("read_key: ReadConsoleInputW FAILED err=" + std::to_string(GetLastError()));
+			// stdin is not a console (piped/redirected): do not spin — yield and
+			// report None so callers can decide (the app exits on repeated None).
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			return {Key::None, 0};
 		}
+		if (ir.EventType == MOUSE_EVENT)
+		{
+			const MOUSE_EVENT_RECORD& m = ir.Event.MouseEvent;
+			if (m.dwEventFlags & MOUSE_WHEELED)
+				return ((int)m.dwButtonState & 0xFFFF) > 0 ? KeyEvent{Key::Up, 0, 0, 0}
+				                                           : KeyEvent{Key::Down, 0, 0, 0};
+			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
+			    !(m.dwEventFlags & DOUBLE_CLICK))
+				return KeyEvent{Key::Click, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
+			if ((m.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
+			    (m.dwEventFlags & DOUBLE_CLICK))
+				return KeyEvent{Key::Enter, 0, m.dwMousePosition.X, m.dwMousePosition.Y};
+			continue;
+		}
 		if (ir.EventType != KEY_EVENT)
-			continue; // mouse / window-buffer-size / menu events: not keyboard input
+			continue; // window-buffer-size / menu events: not input
 		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
 		if (!k.bKeyDown)
 			continue; // ignore key-up records
@@ -174,7 +194,7 @@ inline void disable_quick_edit()
 	DWORD mode = 0;
 	if (!GetConsoleMode(hin, &mode))
 		return;
-	DWORD cleared = mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE | ENABLE_MOUSE_INPUT);
+	DWORD cleared = (mode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE)) | ENABLE_MOUSE_INPUT;
 	if (cleared != mode)
 	{
 		if (SetConsoleMode(hin, cleared))
@@ -577,6 +597,9 @@ private:
 	bool m_deleteSource = false; // delete each source after a successful conversion
 	size_t m_optFocus = 0;  // 0=hc_level 1=threads 2=verify 3=delete-source
 	bool m_pendingConvert = false; // set by the S key: start conversion without review
+	std::wstring m_filter;      // '/'-mode filter on the browser list
+	bool m_filtering = false;   // true while typing into the filter
+	bool m_help = false;        // key-help overlay shown
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
@@ -688,6 +711,16 @@ private:
 		return buf;
 	}
 
+	// Render a progress bar of `width` cells from a 0..1 fraction.
+	static std::string bar_str(double frac, int width)
+	{
+		if (frac < 0) frac = 0;
+		if (frac > 1) frac = 1;
+		int fill = (int)(frac * width);
+		return std::string(status::c_green()) + "[" + std::string((size_t)fill, '=') +
+		       std::string((size_t)(width - fill), ' ') + "]" + status::c_reset();
+	}
+
 	void refresh()
 	{
 		m_entries.clear();
@@ -732,6 +765,19 @@ private:
 		auto cmp = [](const Entry& a, const Entry& b) { return a.name < b.name; };
 		std::sort(dirs.begin(), dirs.end(), cmp);
 		std::sort(files.begin(), files.end(), cmp);
+		// '/'-mode filter: case-insensitive substring match on the entry name.
+		if (!m_filter.empty())
+		{
+			auto match = [&](const Entry& e)
+			{
+				return _wcsnicmp(e.name.c_str(), m_filter.c_str(), m_filter.size()) == 0 ||
+				       std::wstring(e.name).find(m_filter) != std::wstring::npos;
+			};
+			dirs.erase(std::remove_if(dirs.begin(), dirs.end(),
+				  [&](const Entry& e) { return !match(e); }), dirs.end());
+			files.erase(std::remove_if(files.begin(), files.end(),
+				  [&](const Entry& e) { return !match(e); }), files.end());
+		}
 		m_entries.insert(m_entries.end(), dirs.begin(), dirs.end());
 		m_entries.insert(m_entries.end(), files.begin(), files.end());
 	}
@@ -747,6 +793,35 @@ private:
 	}
 
 	// ---- screens ----
+
+	// Key-help overlay: replaces the current frame while shown; any key closes it.
+	static std::vector<std::string> help_lines()
+	{
+		std::vector<std::string> lines;
+		lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  keys" + status::c_reset());
+		lines.push_back(" " + std::string(40, '-'));
+		auto row = [&](const std::string& k, const std::string& v)
+		{
+			lines.push_back(line_of("   ", status::c_green(), k, status::c_reset(),
+				  std::string(std::max(1, 22 - (int)k.size()), ' '), v));
+		};
+		lines.push_back(line_of(" ", status::c_bold(), "Browse", status::c_reset()));
+		row("Up/Down", "move · PageUp/PageDown page");
+		row("1-9 / Left/Right", "jump / cycle drives");
+		row("/", "start filter (type to narrow)");
+		row("Space", "toggle selection");
+		row("Enter / S", "open folder / convert");
+		row("Esc / Backspace", "clear filter/selection, go up");
+		row("click / dbl-click", "move cursor / confirm");
+		row("?", "this help");
+		row("q", "quit");
+		lines.push_back(line_of(" ", status::c_bold(), "Options", status::c_reset()));
+		row("Up/Down/Tab", "field · Left/Right change");
+		row("S", "start now · Enter review");
+		lines.push_back(" " + std::string(40, '-'));
+		lines.push_back(line_of(" ", status::c_dim(), "any key closes this help", status::c_reset()));
+		return lines;
+	}
 
 	bool browse()
 	{
@@ -795,7 +870,10 @@ private:
 				lines.push_back(bar);
 			}
 
-			lines.push_back(line_of(" ", status::c_dim(), "Path: ", m_cwd.string(), status::c_reset()));
+			lines.push_back(line_of(" ", status::c_dim(), "Path: ", m_cwd.string(),
+				(m_filtering || !m_filter.empty())
+					? line_of("  ", status::c_green(), "filter: ", w2u(m_filter), status::c_reset())
+					: std::string(), status::c_reset()));
 			if (!m_selected.empty())
 				lines.push_back(line_of(" ", status::c_green(), std::to_string(m_selected.size()) + " selected", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
@@ -832,13 +910,52 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"1-9 or Left/Right drive · Up/Down move · Space toggle · Enter/S convert · Esc/Backspace up · q quit", status::c_reset()));
+				"1-9 or Left/Right drive · Up/Down move · / filter · Space toggle · Enter/S convert · Esc/Backspace up · ? help · q quit", status::c_reset()));
 
+			if (m_help)
+				lines = help_lines();
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
+			if (m_help)
+			{
+				m_help = false;
+				continue;
+			}
+			// Mouse click moves the cursor to the clicked list row.
+			if (k.key == Key::Click)
+			{
+				int top = 5 + (m_selected.empty() ? 0 : 1);
+				int row = k.my - top;
+				if (row >= 0 && row < listH && (size_t)row < m_entries.size() - m_scroll)
+					m_cursor = m_scroll + (size_t)row;
+				continue;
+			}
+			// '/' enters (or, while filtering, appends to) the filter; '?' toggles help.
+			if (k.key == Key::Char && k.ch == L'/' && !m_filtering)
+			{
+				m_filtering = true;
+				continue;
+			}
+			if (k.key == Key::Char && k.ch == L'?' && !m_filtering)
+			{
+				m_help = true;
+				continue;
+			}
+			if (m_filtering && k.key == Key::Char)
+			{
+				m_filter.push_back((wchar_t)k.ch);
+				refresh();
+				continue;
+			}
+			if (m_filtering && k.key == Key::Backspace)
+			{
+				if (!m_filter.empty()) m_filter.pop_back();
+				refresh();
+				continue;
+			}
 			// Number keys 1..9 jump to the corresponding drive in the selector bar.
-			if (k.key == Key::Char && k.ch >= L'1' && k.ch <= L'9')
+			if (k.key == Key::Char && k.ch >= L'1' && k.ch <= L'9' && !m_filtering)
 			{
 				int idx = k.ch - L'1';
 				if (idx < (int)drives.size())
@@ -882,7 +999,13 @@ private:
 			}
 			else if (k.key == Key::Escape || k.key == Key::Backspace)
 			{
-				if (!m_selected.empty())
+				if (m_filtering || !m_filter.empty())
+				{
+					m_filtering = false;
+					m_filter.clear();
+					refresh();
+				}
+				else if (!m_selected.empty())
 				{
 					// Esc first clears the selection, then navigates up.
 					m_selected.clear();
@@ -966,11 +1089,23 @@ private:
 				"Up/Down field · Left/Right change · Tab field · ", status::c_green(), "S start",
 				status::c_dim(), " · Enter review · Esc back", status::c_reset()));
 
+			if (m_help)
+				lines = help_lines();
 			m_screen.draw(lines);
 			tui_log("options: drawn, waiting for key");
 
 			KeyEvent k = read_key();
 			tui_log("options: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch));
+			if (m_help)
+			{
+				m_help = false;
+				continue;
+			}
+			if (k.key == Key::Char && k.ch == L'?')
+			{
+				m_help = true;
+				continue;
+			}
 			if (k.key == Key::Up)   m_optFocus = (m_optFocus + 3) % 4;
 			else if (k.key == Key::Down) m_optFocus = (m_optFocus + 1) % 4;
 			else if (k.key == Key::Tab)  m_optFocus = (m_optFocus + 1) % 4;
@@ -1025,35 +1160,68 @@ private:
 		int hw = (int)std::thread::hardware_concurrency();
 		if (hw <= 0) hw = 8;
 
-		// Hand off to the engine: leave the alternate screen so its own progress
-		// output prints cleanly to the console.
-		m_screen.exit();
+		// Run the conversions on a worker thread while this thread draws a live
+		// progress frame inside the alternate screen (the engine's Dashboard
+		// mirrors bytes-done/total into status::g_live).
 		int nth = (m_threads <= 0) ? hw : m_threads;
 		m_results.clear();
 		int okCount = 0, inspectCount = 0;
-		for (const auto& sel : m_selected)
+		std::atomic<bool> workerDone{false};
+		std::thread worker([&]
 		{
-			status::phase("Converting: " + w2u(sel));
-			g_lastOutputPath.clear();
-			int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
-
-			ResultItem item;
-			item.inputName = w2u(sel);
-			item.rc = rc;
-			item.hasSize = measure_input_size(sel, item.inputSize);
-			if (rc == 0)
+			for (const auto& sel : m_selected)
 			{
-				item.outputName = w2u(g_lastOutputPath);
-				std::error_code sec;
-				uintmax_t osz = fs::file_size(g_lastOutputPath, sec);
-				if (!sec)
-					item.outputSize = (uint64_t)osz;
-				okCount++;
+				status::phase("Converting: " + w2u(sel));
+				g_lastOutputPath.clear();
+				int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
+
+				ResultItem item;
+				item.inputName = w2u(sel);
+				item.rc = rc;
+				item.hasSize = measure_input_size(sel, item.inputSize);
+				if (rc == 0)
+				{
+					item.outputName = w2u(g_lastOutputPath);
+					std::error_code sec;
+					uintmax_t osz = fs::file_size(g_lastOutputPath, sec);
+					if (!sec)
+						item.outputSize = (uint64_t)osz;
+					okCount++;
+				}
+				else if (rc == 4)
+					inspectCount++; // inspected but nothing to pack (e.g. metadata-only .pkg)
+				m_results.push_back(std::move(item));
 			}
-			else if (rc == 4)
-				inspectCount++; // inspected but nothing to pack (e.g. metadata-only .pkg)
-			m_results.push_back(std::move(item));
+			workerDone = true;
+		});
+
+		status::g_live.active = true;
+		auto t0 = std::chrono::steady_clock::now();
+		while (!workerDone.load())
+		{
+			uint64_t done = status::g_live.done.load();
+			uint64_t total = status::g_live.total.load();
+			double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			double rate = el > 0.0 ? (double)done / el : 0.0;
+			std::vector<std::string> lines;
+			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  converting" + status::c_reset());
+			lines.push_back(" " + std::string(40, '-'));
+			if (m_selected.size() > 1)
+				lines.push_back(line_of(" ", status::c_dim(),
+					std::to_string(m_selected.size()) + " inputs queued", status::c_reset()));
+			if (!status::g_live.label.empty())
+				lines.push_back(line_of(" ", status::c_cyan(), status::g_live.label, status::c_reset()));
+			lines.push_back(line_of(" ", bar_str(total > 0 ? (double)done / (double)total : 0.0, 32),
+				  "  ", status::fmt_bytes((double)done), " / ", status::fmt_bytes((double)total)));
+			lines.push_back(line_of(" ", status::c_dim(),
+				  status::fmt_rate(rate), " · eta ", status::fmt_duration(rate > 0 ? (double)(total - done) / rate : -1),
+				  status::c_reset()));
+			m_screen.draw(lines);
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
+		worker.join();
+		status::g_live.active = false;
+
 		m_lastRc = (okCount + inspectCount == (int)m_selected.size()) ? 0 : 1;
 		if (inspectCount > 0 && okCount == 0)
 			m_lastMsg = std::to_string(inspectCount) + " of " + std::to_string(m_selected.size()) +
