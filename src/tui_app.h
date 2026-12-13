@@ -141,8 +141,11 @@ inline KeyEvent read_key()
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			return {Key::None, 0};
 		}
+		// Resize events are SKIPPED here: conhost emits one per repaint, so
+		// returning them as keys buries real input under a flood. Resizes are
+		// detected by polling the console size in the frame loops instead.
 		if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT)
-			return {Key::Resize, 0, 0, 0};
+			continue;
 		if (ir.EventType == MOUSE_EVENT)
 		{
 			const MOUSE_EVENT_RECORD& m = ir.Event.MouseEvent;
@@ -158,7 +161,7 @@ inline KeyEvent read_key()
 			continue;
 		}
 		if (ir.EventType != KEY_EVENT)
-			continue; // window-buffer-size / menu events: not input
+			continue; // menu events: not input
 		const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
 		if (!k.bKeyDown)
 			continue; // ignore key-up records
@@ -196,8 +199,7 @@ inline KeyEvent try_key()
 	if (ir.EventType != KEY_EVENT)
 	{
 		::ReadConsoleInputW(hin, &ir, 1, &n);
-		return ir.EventType == WINDOW_BUFFER_SIZE_EVENT ? KeyEvent{Key::Resize, 0, 0, 0}
-		                                               : KeyEvent{Key::None, 0, 0, 0};
+		return {Key::None, 0, 0, 0};
 	}
 	const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
 	if (!k.bKeyDown)
@@ -720,6 +722,7 @@ private:
 	int m_sort = 0;            // 0 name, 1 size, 2 type
 	int m_typeFilter = 0;      // 0 all, 1 .pkg, 2 .zar, 3 images
 	bool m_showHidden = false; // list hidden/system dirs too
+	int m_lastW = 0, m_lastH = 0; // console size at last frame (resize detection)
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
@@ -983,6 +986,13 @@ private:
 
 	bool browse()
 	{
+		// Resize detection: conhost's buffer-size events are unreliable, so compare
+		// the polled console size against the last frame and redraw when it changed.
+		if (m_screen.width() != m_lastW || m_screen.height() != m_lastH)
+		{
+			m_lastW = m_screen.width();
+			m_lastH = m_screen.height();
+		}
 		int h = m_screen.height();
 		// Line budget: title, drive bar, path, (optional) selection, separator, list,
 		// separator, help = up to 8 chrome lines; the list gets the rest.
