@@ -3148,6 +3148,7 @@ int main(int argc, char** argv)
 	LPWSTR* wargv = wargvV.empty() ? nullptr : reinterpret_cast<LPWSTR*>(wargvV.data());
 	int wargc = (int)wargvV.size();
 #endif
+	const std::wstring argv0 = (wargv && wargv[0]) ? wargv[0] : std::wstring(L"kyl4conv");
 	int defaultThreads = (int)std::thread::hardware_concurrency();
 	if (defaultThreads <= 0)
 		defaultThreads = 8;
@@ -3245,7 +3246,7 @@ int main(int argc, char** argv)
 			// No console: fall through to the CLI (usage + exit 2 below).
 			fprintf(stderr, "--tui requires an interactive console; use the CLI instead.\n");
 			fprintf(stderr, "usage: %s <input> [out.lz4.zar] [hc_level=N] [threads=N|auto] [flags]\n",
-			        wide_to_utf8(wargv[0]).c_str());
+			        wide_to_utf8(argv0).c_str());
 			LocalFree(wargv);
 			return 2;
 		}
@@ -3285,7 +3286,7 @@ int main(int argc, char** argv)
 		        "The resolved output path is always printed before conversion starts.\n"
 		        "\n"
 		        "Tip: you can also drag and drop a .zar / .exfat file or game folder onto kyl4conv.exe.\n",
-		        wide_to_utf8(wargv[0]).c_str(), wide_to_utf8(wargv[0]).c_str(),
+		        wide_to_utf8(argv0).c_str(), wide_to_utf8(argv0).c_str(),
 		        (int)LZ4HC_CLEVEL_MIN, (int)LZ4HC_CLEVEL_MAX, defaultThreads);
 
 		// No arguments and not an explicit --help: offer to launch the interactive
