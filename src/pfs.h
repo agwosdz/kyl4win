@@ -822,7 +822,7 @@ inline bool Reader::ListDirectory(const std::string& path, std::vector<Dirent>& 
 inline bool Reader::GetFile(const std::string& path, Node* out)
 {
 	int32_t idx = ResolvePath(path);
-	if (idx < 0 || !m_nodes[idx].isFile)
+	if (idx < 0 || (size_t)idx >= m_nodes.size() || !m_nodes[idx].isFile)
 		return false;
 	*out = m_nodes[idx];
 	return true;
