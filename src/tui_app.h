@@ -33,11 +33,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <thread>
@@ -110,7 +112,7 @@ LONG WINAPI tui_unhandled_filter(EXCEPTION_POINTERS* ep)
 
 // ---- keyboard -----------------------------------------------------------------
 
-enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, Click, None };
+enum class Key { Up, Down, Left, Right, Enter, Backspace, Escape, Tab, Char, Click, Home, End, PageUp, PageDown, Resize, None };
 
 struct KeyEvent
 {
@@ -139,6 +141,8 @@ inline KeyEvent read_key()
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			return {Key::None, 0};
 		}
+		if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT)
+			return {Key::Resize, 0, 0, 0};
 		if (ir.EventType == MOUSE_EVENT)
 		{
 			const MOUSE_EVENT_RECORD& m = ir.Event.MouseEvent;
@@ -165,19 +169,60 @@ inline KeyEvent read_key()
 		case VK_DOWN:  return {Key::Down, 0};
 		case VK_LEFT:  return {Key::Left, 0};
 		case VK_RIGHT: return {Key::Right, 0};
-		case VK_RETURN:
-		case VK_PRIOR: return {Key::Enter, 0}; // PageUp also confirms (convenient)
-		case VK_NEXT:  return {Key::Down, 0};  // PageDown pages the list down
+		case VK_RETURN: return {Key::Enter, 0};
 		case VK_BACK:  return {Key::Backspace, 0};
 		case VK_ESCAPE:return {Key::Escape, 0};
 		case VK_TAB:   return {Key::Tab, 0};
-		case VK_HOME:  return {Key::Up, 0};
-		case VK_END:   return {Key::Down, 0};
+		case VK_HOME:  return {Key::Home, 0};
+		case VK_END:   return {Key::End, 0};
+		case VK_PRIOR: return {Key::PageUp, 0};
+		case VK_NEXT:  return {Key::PageDown, 0};
 		}
 		wchar_t c = k.uChar.UnicodeChar;
 		if (c != 0)
 			return {Key::Char, static_cast<uint32_t>(c)};
 	}
+}
+
+// Non-blocking key poll: returns a key if one is already pending, else None.
+// Used by the live conversion frame so Esc/q can cancel without a blocking read.
+inline KeyEvent try_key()
+{
+	HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+	INPUT_RECORD ir;
+	DWORD n = 0;
+	if (!::PeekConsoleInputW(hin, &ir, 1, &n) || n == 0)
+		return {Key::None, 0, 0, 0};
+	if (ir.EventType != KEY_EVENT)
+	{
+		::ReadConsoleInputW(hin, &ir, 1, &n);
+		return ir.EventType == WINDOW_BUFFER_SIZE_EVENT ? KeyEvent{Key::Resize, 0, 0, 0}
+		                                               : KeyEvent{Key::None, 0, 0, 0};
+	}
+	const KEY_EVENT_RECORD& k = ir.Event.KeyEvent;
+	if (!k.bKeyDown)
+	{
+		::ReadConsoleInputW(hin, &ir, 1, &n);
+		return {Key::None, 0, 0, 0};
+	}
+	::ReadConsoleInputW(hin, &ir, 1, &n);
+	switch (k.wVirtualKeyCode)
+	{
+	case VK_UP:    return {Key::Up, 0, 0, 0};
+	case VK_DOWN:  return {Key::Down, 0, 0, 0};
+	case VK_LEFT:  return {Key::Left, 0, 0, 0};
+	case VK_RIGHT: return {Key::Right, 0, 0, 0};
+	case VK_RETURN:return {Key::Enter, 0, 0, 0};
+	case VK_BACK:  return {Key::Backspace, 0, 0, 0};
+	case VK_ESCAPE:return {Key::Escape, 0, 0, 0};
+	case VK_TAB:   return {Key::Tab, 0, 0, 0};
+	case VK_HOME:  return {Key::Home, 0, 0, 0};
+	case VK_END:   return {Key::End, 0, 0, 0};
+	}
+	wchar_t c = k.uChar.UnicodeChar;
+	if (c != 0)
+		return {Key::Char, (uint32_t)c, 0, 0};
+	return {Key::None, 0, 0, 0};
 }
 
 // ---- screen -------------------------------------------------------------------
@@ -552,6 +597,7 @@ public:
 	// Returns 0 on quit.
 	int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
+		load_config();
 		m_screen.enter();
 		m_cwd = fs::current_path();
 		refresh();
@@ -576,11 +622,82 @@ public:
 			if (quit || m_quit)
 				break;
 		}
+		save_config();
 		m_screen.exit();
 		return 0;
 	}
 
 private:
+	// ---- persistence (%APPDATA%\kyl4conv\config.txt) ----
+	static std::wstring config_path()
+	{
+		wchar_t buf[MAX_PATH];
+		DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+		if (n == 0 || n >= MAX_PATH)
+			return {};
+		fs::path dir = fs::path(buf) / L"kyl4conv";
+		std::error_code ec;
+		fs::create_directories(dir, ec);
+		return (dir / L"config.txt").wstring();
+	}
+
+	void load_config()
+	{
+		std::wstring path = config_path();
+		if (path.empty())
+			return;
+		std::ifstream f{fs::path(path)};
+		if (!f)
+			return;
+		std::string line;
+		bool inQueue = false;
+		while (std::getline(f, line))
+		{
+			if (line.empty())
+				continue;
+			if (line == "[queue]")
+			{
+				inQueue = true;
+				continue;
+			}
+			if (inQueue)
+			{
+				m_selected.push_back(u2w(line));
+				continue;
+			}
+			auto eq = line.find('=');
+			if (eq == std::string::npos)
+				continue;
+			std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+			if (k == "level") m_level = std::clamp(std::stoi(v), kLevelMin, kLevelMax);
+			else if (k == "threads") m_threads = std::stoi(v);
+			else if (k == "verify") m_verify = (v == "1");
+			else if (k == "deletesource") m_deleteSource = (v == "1");
+			else if (k == "sort") m_sort = std::clamp(std::stoi(v), 0, 2);
+			else if (k == "typefilter") m_typeFilter = std::clamp(std::stoi(v), 0, 3);
+			else if (k == "showhidden") m_showHidden = (v == "1");
+		}
+	}
+
+	void save_config()
+	{
+		std::wstring path = config_path();
+		if (path.empty())
+			return;
+		std::ofstream f{fs::path(path)};
+		if (!f)
+			return;
+		f << "level=" << m_level << "\n"
+		  << "threads=" << m_threads << "\n"
+		  << "verify=" << (m_verify ? 1 : 0) << "\n"
+		  << "deletesource=" << (m_deleteSource ? 1 : 0) << "\n"
+		  << "sort=" << m_sort << "\n"
+		  << "typefilter=" << m_typeFilter << "\n"
+		  << "showhidden=" << (m_showHidden ? 1 : 0) << "\n"
+		  << "[queue]\n";
+		for (const auto& sel : m_selected)
+			f << w2u(sel) << "\n";
+	}
 	// ---- state ----
 	Screen& m_screen;
 	Mode m_mode = Mode::Browse;
@@ -600,6 +717,9 @@ private:
 	std::wstring m_filter;      // '/'-mode filter on the browser list
 	bool m_filtering = false;   // true while typing into the filter
 	bool m_help = false;        // key-help overlay shown
+	int m_sort = 0;            // 0 name, 1 size, 2 type
+	int m_typeFilter = 0;      // 0 all, 1 .pkg, 2 .zar, 3 images
+	bool m_showHidden = false; // list hidden/system dirs too
 
 	int m_lastRc = 0;
 	std::string m_lastMsg;
@@ -615,6 +735,8 @@ private:
 		bool hasSize = false;     // false when the input size could not be measured
 	};
 	std::vector<ResultItem> m_results;
+	std::mutex m_liveMx;                 // guards m_liveDone
+	std::vector<std::string> m_liveDone; // names finished so far in this run
 
 	static constexpr int kLevelMin = 2;
 	static constexpr int kLevelMax = 12;
@@ -750,8 +872,8 @@ private:
 			e.isDir = it->is_directory(sec);
 			if (e.isDir)
 			{
-				// Never list hidden/system directories (recycle bin etc.).
-				if (is_hidden_system_dir(e.name))
+				// Hidden/system dirs (recycle bin etc.) only when toggled in.
+				if (!m_showHidden && is_hidden_system_dir(e.name))
 					continue;
 				e.tag = "folder";
 			}
@@ -763,8 +885,40 @@ private:
 			(e.isDir ? dirs : files).push_back(e);
 		}
 		auto cmp = [](const Entry& a, const Entry& b) { return a.name < b.name; };
-		std::sort(dirs.begin(), dirs.end(), cmp);
-		std::sort(files.begin(), files.end(), cmp);
+		auto cmpSize = [](const Entry& a, const Entry& b)
+		{
+			if (a.isDir != b.isDir) return a.isDir; // folders first regardless
+			return a.size > b.size;
+		};
+		auto cmpType = [](const Entry& a, const Entry& b)
+		{
+			if (a.isDir != b.isDir) return a.isDir;
+			return a.tag < b.tag;
+		};
+		auto c = m_sort == 1 ? cmpSize : (m_sort == 2 ? cmpType : cmp);
+		std::sort(dirs.begin(), dirs.end(), c);
+		std::sort(files.begin(), files.end(), c);
+		// Type filter: .pkg / .zar / images.
+		if (m_typeFilter)
+		{
+			auto extOf = [&](const Entry& e)
+			{
+				size_t d = e.name.find_last_of(L'.');
+				std::wstring ext = d == std::wstring::npos ? std::wstring() : e.name.substr(d);
+				for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+				return ext;
+			};
+			auto want = [&](const Entry& e)
+			{
+				if (e.isDir) return true;
+				std::wstring ext = extOf(e);
+				if (m_typeFilter == 1) return ext == L".pkg";
+				if (m_typeFilter == 2) return ext == L".zar";
+				return ext == L".exfat" || ext == L".ffpfsc" || ext == L".ffpkg";
+			};
+			files.erase(std::remove_if(files.begin(), files.end(),
+				  [&](const Entry& e) { return !want(e); }), files.end());
+		}
 		// '/'-mode filter: case-insensitive substring match on the entry name.
 		if (!m_filter.empty())
 		{
@@ -806,7 +960,11 @@ private:
 				  std::string(std::max(1, 22 - (int)k.size()), ' '), v));
 		};
 		lines.push_back(line_of(" ", status::c_bold(), "Browse", status::c_reset()));
-		row("Up/Down", "move · PageUp/PageDown page");
+		row("Up/Down", "move");
+		row("Home/End", "top / bottom");
+		row("PageUp/PgDn", "page the list");
+		row("o / T / H", "sort / type filter / hidden");
+		row("c", "clear selection");
 		row("1-9 / Left/Right", "jump / cycle drives");
 		row("/", "start filter (type to narrow)");
 		row("Space", "toggle selection");
@@ -870,6 +1028,16 @@ private:
 				lines.push_back(bar);
 			}
 
+			{
+				std::string flags;
+				if (m_sort) flags += line_of(" sort=", status::c_cyan(),
+					 m_sort == 1 ? "size" : "type", status::c_reset());
+				if (m_typeFilter) flags += line_of(" type=", status::c_cyan(),
+					 m_typeFilter == 1 ? ".pkg" : (m_typeFilter == 2 ? ".zar" : "images"), status::c_reset());
+				if (m_showHidden) flags += line_of(" hidden=on", status::c_cyan());
+				if (!flags.empty())
+					lines.push_back(line_of(" ", status::c_dim(), "View:", flags, status::c_reset()));
+			}
 			lines.push_back(line_of(" ", status::c_dim(), "Path: ", m_cwd.string(),
 				(m_filtering || !m_filter.empty())
 					? line_of("  ", status::c_green(), "filter: ", w2u(m_filter), status::c_reset())
@@ -910,7 +1078,7 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"1-9 or Left/Right drive · Up/Down move · / filter · Space toggle · Enter/S convert · Esc/Backspace up · ? help · q quit", status::c_reset()));
+				"1-9/Left/Right drive · Up/Down/Home/End/PgUp/PgDn move · / filter · T type · o sort · H hidden · Space toggle · c clear · Enter/S convert · Esc up · ? help · q quit", status::c_reset()));
 
 			if (m_help)
 				lines = help_lines();
@@ -984,7 +1152,16 @@ private:
 				refresh();
 				continue;
 			}
-			if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
+			if (k.key == Key::Resize) { continue; }
+			if (k.key == Key::Home)  { m_cursor = 0; }
+			else if (k.key == Key::End) { if (!m_entries.empty()) m_cursor = m_entries.size() - 1; }
+			else if (k.key == Key::PageUp)   { m_cursor = m_cursor >= (size_t)listH ? m_cursor - (size_t)listH : 0; }
+			else if (k.key == Key::PageDown) { m_cursor = std::min(m_cursor + (size_t)listH, m_entries.empty() ? 0 : m_entries.size() - 1); }
+			else if (k.key == Key::Char && k.ch == L'o') { m_sort = (m_sort + 1) % 3; refresh(); }
+			else if (k.key == Key::Char && k.ch == L'T') { m_typeFilter = (m_typeFilter + 1) % 4; refresh(); }
+			else if (k.key == Key::Char && k.ch == L'H') { m_showHidden = !m_showHidden; refresh(); }
+			else if (k.key == Key::Char && k.ch == L'c') { m_selected.clear(); }
+			else if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
 			else if (k.key == Key::Char && k.ch == L' ')
 			{
@@ -1170,13 +1347,30 @@ private:
 		int okCount = 0, inspectCount = 0;
 		std::atomic<bool> workerDone{false};
 		status::g_live.active = true; // before the worker can construct a Dashboard
+		status::g_cancel = false;
+		status::g_cancelled = false;
+		status::g_live.item = 0;
+		status::g_live.items = m_selected.size();
+		status::g_live.doneItems = 0;
+		{
+			std::lock_guard<std::mutex> lk(m_liveMx);
+			m_liveDone.clear();
+		}
 		std::thread worker([&]
 		{
+			status::g_live.items = m_selected.size();
+			size_t idx = 0;
 			for (const auto& sel : m_selected)
 			{
+				status::g_live.item = ++idx;
 				status::phase("Converting: " + w2u(sel));
 				g_lastOutputPath.clear();
 				int rc = convert(sel, m_level, nth, m_verify, m_deleteSource);
+				{
+					std::lock_guard<std::mutex> lk(m_liveMx);
+					m_liveDone.push_back(w2u(sel));
+				}
+				status::g_live.doneItems = idx;
 
 				ResultItem item;
 				item.inputName = w2u(sel);
@@ -1209,9 +1403,17 @@ private:
 			std::vector<std::string> lines;
 			lines.push_back(std::string(status::c_bold()) + "kyl4conv  —  converting" + status::c_reset());
 			lines.push_back(" " + std::string(40, '-'));
-			if (m_selected.size() > 1)
+			{
+				std::lock_guard<std::mutex> lk(m_liveMx);
 				lines.push_back(line_of(" ", status::c_dim(),
-					std::to_string(m_selected.size()) + " inputs queued", status::c_reset()));
+					"item ", std::to_string(status::g_live.item.load()), " / ",
+					std::to_string(status::g_live.items.load()),
+					" · done ", std::to_string(status::g_live.doneItems.load()), status::c_reset()));
+				size_t show = m_liveDone.size();
+				for (size_t i = show; i > 0 && i > show - 2; i--)
+					lines.push_back(line_of("   ", status::c_green(), "done", status::c_reset(),
+						  "  ", m_liveDone[i - 1]));
+			}
 			if (!status::g_live.label.empty())
 				lines.push_back(line_of(" ", status::c_cyan(), status::g_live.label, status::c_reset()));
 			lines.push_back(line_of(" ", bar_str(total > 0 ? (double)done / (double)total : 0.0, 32),
@@ -1219,6 +1421,9 @@ private:
 			lines.push_back(line_of(" ", status::c_dim(),
 				  status::fmt_rate(rate), " · eta ", status::fmt_duration(rate > 0 ? (double)(total - done) / rate : -1),
 				  status::c_reset()));
+			KeyEvent k = try_key();
+			if (k.key == Key::Escape || (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q')))
+				status::g_cancel = true;
 			m_screen.draw(lines);
 			if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2))
 			{
@@ -1232,6 +1437,9 @@ private:
 		status::g_live.active = false;
 
 		m_lastRc = (okCount + inspectCount == (int)m_selected.size()) ? 0 : 1;
+		if (status::g_cancelled.load())
+			m_lastMsg = "cancelled after " + std::to_string(okCount) + " of " +
+			            std::to_string(m_selected.size()) + " converted.";
 		if (inspectCount > 0 && okCount == 0)
 			m_lastMsg = std::to_string(inspectCount) + " of " + std::to_string(m_selected.size()) +
 			            " inspected — nothing to pack (metadata-only packages carry no game content).";
@@ -1267,6 +1475,41 @@ private:
 			else
 				lines.push_back(" Input    : " + std::to_string(m_selected.size()) + " selected");
 			lines.push_back(line_of(" Output   : ", status::c_dim(), "(auto — next to each input)", status::c_reset()));
+			{
+				// Pre-run estimate: raw size, prudent compressed estimate (0.75x + 64 MiB
+				// structure overhead), and free space on the output volume.
+				uint64_t raw = 0;
+				bool haveRaw = false;
+				for (const auto& sel : m_selected)
+				{
+					uint64_t sz = 0;
+					if (measure_input_size(sel, sz)) { raw += sz; haveRaw = true; }
+				}
+				if (haveRaw)
+				{
+					uint64_t est = (uint64_t)((double)raw * 0.75) + (64ull << 20);
+					lines.push_back(line_of(" Raw      : ", status::c_dim(), fmt_size(raw),
+						  "  est. archive ", status::c_dim(), fmt_size(est), status::c_reset()));
+					std::wstring root = m_selected.empty() ? std::wstring() : (m_selected[0].c_str(), std::wstring());
+					if (!m_selected.empty())
+					{
+						fs::path pp(m_selected[0]);
+						root = pp.root_path().wstring();
+					}
+					if (!root.empty() && root.size() >= 2)
+					{
+						ULARGE_INTEGER freeBytes{}, total{}, unit{};
+						std::wstring vol = root;
+						if (vol.size() > 2 && vol.back() != L'\\') vol += L'\\';
+						if (GetDiskFreeSpaceExW(vol.c_str(), &freeBytes, &total, &unit))
+							lines.push_back(line_of(" Free     : ", status::c_dim(),
+								  fmt_size((uint64_t)freeBytes.QuadPart),
+								  est > (uint64_t)freeBytes.QuadPart
+									? line_of("  ", status::c_red(), "NOT ENOUGH", status::c_reset())
+									: std::string(), status::c_reset()));
+					}
+				}
+			}
 			lines.push_back(" hc_level : " + std::to_string(m_level));
 			lines.push_back(" threads  : " + (m_threads <= 0 ? "auto (" + std::to_string(hw) + ")" : std::to_string(m_threads)));
 			lines.push_back(" verify   : " + std::string(m_verify ? "on" : "off"));

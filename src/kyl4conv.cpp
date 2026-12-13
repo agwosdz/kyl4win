@@ -258,6 +258,13 @@ struct WinOutWriter
 
 	bool write_hashed(const void* data, size_t n)
 	{
+		if (status::g_cancel.load())
+		{
+			// Cancellation choke point: every pack loop treats a false return as
+			// a write failure and aborts + deletes the partial output.
+			status::g_cancelled = true;
+			return false;
+		}
 		sha_256_write(&sha, data, n);
 		return write_raw(data, n);
 	}
