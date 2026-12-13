@@ -32,12 +32,7 @@
 
 #pragma once
 
-#ifdef _WIN32
 #include <windows.h>
-#else
-#include <sys/ioctl.h>
-#include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -304,7 +299,6 @@ private:
 	// Current console width in columns (fallback 80).
 	static int consoleWidth()
 	{
-#ifdef _WIN32
 		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
 		CONSOLE_SCREEN_BUFFER_INFO info;
 		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
@@ -314,19 +308,11 @@ private:
 				return w;
 		}
 		return 80;
-#else
-		struct winsize ws{};
-		if (::ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20)
-			return ws.ws_col;
-		return 80;
-#endif
-}
-
+	}
 
 	// Current console height in rows (fallback 24).
 	static int consoleHeight()
 	{
-#ifdef _WIN32
 		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
 		CONSOLE_SCREEN_BUFFER_INFO info;
 		if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
@@ -336,14 +322,7 @@ private:
 				return hgt;
 		}
 		return 24;
-#else
-		struct winsize ws{};
-		if (::ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 8)
-			return ws.ws_row;
-		return 24;
-#endif
-}
-
+	}
 
 	// ---- state ---------------------------------------------------------------
 
