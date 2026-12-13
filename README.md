@@ -82,10 +82,44 @@ encrypted with a console-provisioned key.
 outer image, EKPFS key ladder in `src/pkg_crypto.h`) is implemented and unit-tested
 (12/12) but not yet connected to conversion.
 
-## Building
+## Getting the source
 
-Run `build.cmd` from the repo root. It requires **CMake**, **Ninja** and **git** on `PATH`
-and produces `build\kyl4conv.exe`, `build\kyl4-ztest.exe`, `build\zarchive.exe`.
+The five dependencies are git submodules, so clone recursively:
+
+```
+git clone --recursive https://github.com/agwosdz/kyl4win.git
+```
+
+Or clone plain and initialize the submodules afterwards:
+
+```
+git clone https://github.com/agwosdz/kyl4win.git
+cd kyl4win
+git submodule update --init --depth 1
+```
+
+To move the whole tree to the pinned dependency commits (e.g. after switching branches):
+
+```
+git submodule update --init --recursive --depth 1
+```
+
+A source distribution without `.git` (the `kyl4win_Zet_src.zip` archive) needs no manual
+step: `build.cmd` clones the submodules' upstream repos at the pinned refs itself.
+
+## Build requirements
+
+- **Windows** (x64), PowerShell/cmd for `build.cmd`.
+- **CMake** ≥ 3.20 and **Ninja** on `PATH`.
+- **git** on `PATH` (dependency fetch/verify; not needed with `KYL4_SKIP_DEPS=1`).
+- A C/C++ toolchain, either:
+  - **MinGW-w64** (gcc/g++) on `PATH`, or a portable copy in `.toolchain\mingw64`; or
+  - **MSVC** via Visual Studio / Build Tools with the "Desktop development with C++"
+    workload (located automatically with `vswhere`).
+- Disk space for the build tree and the submodules (a few hundred MB).
+
+Run `build.cmd` from the repo root. It produces `build\kyl4conv.exe`, `build\kyl4-ztest.exe`,
+`build\zarchive.exe`.
 
 `build.cmd` first takes care of the third-party dependencies (see below), then selects a
 toolchain in this order:
