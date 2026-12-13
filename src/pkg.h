@@ -90,6 +90,7 @@ public:
 	// True if the CNT lists any entry that looks like game content (a file entry
 	// beyond the well-known metadata ids). For metadata-only packages this is false.
 	bool HasGameContent() const { return m_hasGameContent; }
+	uint64_t cntOffset() const { return m_fih.cntOffset; }
 
 	// Human-readable container type: "FIH" / "LIH" / "CNT" / "unknown".
 	std::string ContainerType() const;
@@ -180,17 +181,39 @@ inline bool Reader::ParseFih(std::string* err)
 	m_fih.superblockOffset = rd64(0x20);
 	m_fih.cntOffset = rd64(0x58);
 
-	if (m_fih.formatVersion != 3)
+	if (m_fih.formatVersion != 3 && m_fih.formatVersion != 1)
 	{
 		if (err) *err = "unsupported package format version " + std::to_string(m_fih.formatVersion);
 		return false;
+	}
+	// Version-1 LIH containers nest a version-3 FIH at u32@0x10; follow the chain
+	// and adopt the inner header's offsets.
+	if (m_fih.formatVersion == 1)
+	{
+		uint32_t inner = 0;
+		memcpy(&inner, hdr + 0x10, 4);
+		uint8_t ih[64]{};
+		if (!ReadAt(inner, ih, sizeof(ih)))
+		{
+			if (err) *err = "version-1 container: cannot read nested FIH";
+			return false;
+		}
+		m_fih.formatVersion = ih[6];
+		auto rd64i = [&](int off) { uint64_t v; memcpy(&v, ih + off, 8); return v; };
+		m_fih.pfsOffset = rd64i(0x10);
+		m_fih.pfsSize = rd64i(0x18);
+		m_fih.superblockOffset = rd64i(0x20);
+		m_fih.cntOffset = rd64i(0x58);
 	}
 	return true;
 }
 
 inline bool Reader::ParseCnt(std::string* err)
 {
-	// The embedded CNT sits at cntOffset; verify its magic.
+	// The embedded CNT sits at cntOffset; verify its magic. Version-1 containers
+	// carry no CNT at all — treat a zero offset as "no metadata", not an error.
+	if (m_fih.cntOffset == 0)
+		return true;
 	uint8_t magic[4];
 	if (!ReadAt(m_fih.cntOffset, magic, sizeof(magic)))
 	{

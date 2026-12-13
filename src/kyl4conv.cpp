@@ -177,6 +177,7 @@ struct WinOutWriter
 	std::condition_variable m_cvSpace;           // signaled when queue drains below cap
 	bool m_stop = false;
 	bool m_writeFailed = false;
+	uint64_t m_fileOff = 0;  // writer-thread position, independent of the producer's opos
 
 	bool open(const std::wstring& outPath)
 	{
@@ -218,7 +219,7 @@ struct WinOutWriter
 			// Append to the staging buffer and flush in kWriteChunk-sized pieces.
 			staging.insert(staging.end(), chunk.begin(), chunk.end());
 			size_t off = 0;
-			uint64_t fileOff = opos;
+			uint64_t fileOff = m_fileOff;
 			while (off < staging.size())
 			{
 				size_t want = std::min<size_t>(staging.size() - off, kWriteChunk);
@@ -235,7 +236,7 @@ struct WinOutWriter
 				off += want;
 				fileOff += want;
 			}
-			opos = fileOff;
+			m_fileOff = fileOff;
 			staging.clear();
 		}
 		// Drain anything left (should be empty once m_stop is set after a finish()).
@@ -484,7 +485,14 @@ static bool verify_zar_integrity(plat::Handle h, const Footer& f, uint64_t fsize
 	sha_256_write(&sha, &tmp, sizeof(tmp));
 	sha_256_close(&sha);
 
-	return memcmp(hash, f.integrityHash, sizeof(hash)) == 0;
+	bool ok = memcmp(hash, f.integrityHash, sizeof(hash)) == 0;
+	if (!ok && getenv("KYL4_DBG"))
+	{
+		char hb[64], sb[64];
+		for (int i = 0; i < 16; i++) { sprintf(hb + i * 2, "%02x", hash[i]); sprintf(sb + i * 2, "%02x", f.integrityHash[i]); }
+		fprintf(stderr, "[dbg] computed=%s stored=%s footerOff=%llu\n", hb, sb, (unsigned long long)footerOff);
+	}
+	return ok;
 }
 
 static bool lz4_compress_blocks(const uint8_t* inData,
@@ -582,6 +590,8 @@ static bool write_offset_records_and_footer(WinOutWriter& out,
                                             size_t nrec,
                                             const std::function<bool(Footer&)>& writeSections)
 {
+	if (getenv("KYL4_DBG"))
+		fprintf(stderr, "[dbg] wofr entry opos=%llu\n", (unsigned long long)out.opos);
 	nf.sectionCompressedData = {0, out.opos};
 	while ((out.opos % 8) != 0)
 	{
@@ -613,6 +623,8 @@ static bool write_offset_records_and_footer(WinOutWriter& out,
 
 	nf.magic = Footer::kMagic;
 	nf.version = Footer::kVersionKYL4;
+	if (getenv("KYL4_DBG"))
+		fprintf(stderr, "[dbg] wofr pre-totalSize opos=%llu\n", (unsigned long long)out.opos);
 	nf.totalSize = out.opos + sizeof(Footer);
 	memset(nf.integrityHash, 0, sizeof(nf.integrityHash));
 	Footer tmp{};
@@ -2364,6 +2376,26 @@ static bool enumerate_pkg(pfs::InnerReader& reader, TreeBuilder& tb,
 	return true;
 }
 
+// Probe the outer PFS for the inner-image files, trying plaintext and XTS-decrypted
+// opens and both superblock-offset variants. Returns true and fills the nodes on success.
+static bool ProbeOuterPfs(pkg::Reader& r, plat::Handle pkgFile, pfs::Node* naps, pfs::Node* image)
+{
+	pfs::FileImageSource src(pkgFile);
+	for (int variant = 0; variant < 4; ++variant)
+	{
+		pfs::Reader rd;
+		uint64_t sbOff = variant == 0 ? r.fih().superblockOffset
+		                 : variant == 1 ? r.fih().pfsOffset
+		                                 : 0;
+		bool dec = variant != 3;
+		if (!rd.OpenSource(src, r.fih().pfsOffset, sbOff, dec, nullptr))
+			continue;
+		if (rd.GetFile("naps_pkg_layout.dat", naps) && rd.GetFile("pfs_image.dat", image))
+			return true;
+	}
+	return false;
+}
+
 static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, int level, int nth,
                     const ConvertOptions& opts)
 {
@@ -2391,6 +2423,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	}
 	pfs::FileImageSource outerSource(pkgFile);
 	pfs::Reader outer;
+	pfs::Reader* outerP = &outer;
 	if (!outer.OpenSource(outerSource, pkgReader.fih().pfsOffset, pkgReader.fih().superblockOffset,
 	                      true, &err))
 	{
@@ -2400,8 +2433,42 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	}
 
 	pfs::Node napsNode, imageNode;
-	if (!outer.GetFile("naps_pkg_layout.dat", &napsNode) || !outer.GetFile("pfs_image.dat", &imageNode))
+	bool have = outer.GetFile("naps_pkg_layout.dat", &napsNode) &&
+	            outer.GetFile("pfs_image.dat", &imageNode);
+	if (!have)
 	{
+		// Version-1 / encrypted outer images: retry with XTS decryption of the
+		// outer PFS (sectors >= 1) before declaring the package metadata-only.
+		pfs::Reader outerDec;
+		for (int variant = 0; variant < 3 && !have; ++variant)
+		{
+			uint64_t sbOff = variant == 0 ? pkgReader.fih().superblockOffset
+		                     : variant == 1 ? pkgReader.fih().pfsOffset
+		                                     : 0;
+			bool dec = variant != 2;
+			if (!outerDec.OpenSource(outerSource, pkgReader.fih().pfsOffset, sbOff, dec, &err))
+				continue;
+			have = outerDec.GetFile("naps_pkg_layout.dat", &napsNode) &&
+		              outerDec.GetFile("pfs_image.dat", &imageNode);
+			if (have)
+				outerP = &outerDec;
+		}
+	}
+	if (!have)
+	{
+		// Debug: list what the outer PFS actually contains.
+		{
+			uint8_t hb[64]{};
+			plat::read_at(pkgFile, hb, 32, pkgReader.fih().pfsOffset);
+			fprintf(stderr, "  pfsOffset magic: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			        hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]);
+			plat::read_at(pkgFile, hb, 32, pkgReader.fih().superblockOffset);
+			fprintf(stderr, "  sbOffset magic: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			        hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]);
+			const auto& ns = outerP->nodes();
+			for (size_t i = 1; i < ns.size() && i < 40; ++i)
+				fprintf(stderr, "  outer node %zu: %s\n", i, ns[i].name.c_str());
+		}
 		status::fail("Package has no inner game image (naps_pkg_layout.dat / pfs_image.dat missing) — metadata only.");
 		::plat::close(pkgFile);
 		return 4;
@@ -2681,6 +2748,8 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		return 1;
 	}
 
+	if (getenv("KYL4_DBG"))
+		fprintf(stderr, "[dbg] post-data opos=%llu\n", (unsigned long long)out.opos);
 	Footer nf{};
 	auto writeTreeAndNames = [&](Footer& dstFooter) -> bool
 	{
@@ -2788,6 +2857,8 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	// Invalid-package guard: re-read the finished archive and check its integrity
 	// hash. A package whose outer PFS or inner image decodes badly can still produce
 	// a structurally complete but corrupt archive; never leave that behind silently.
+	// Set KYL4_OUT_VERIFY=0 to skip the re-read (keeps the file for offline diagnosis).
+	if (getenv("KYL4_OUT_VERIFY") == nullptr || getenv("KYL4_OUT_VERIFY")[0] != '0')
 	{
 		plat::Handle vh = plat::open_ro(outPath);
 		if (vh == plat::kInvalid)
@@ -2807,7 +2878,11 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		if (!valid)
 		{
 			status::fail("Produced archive failed its integrity check (invalid package content); "
-			            "deleted " + wide_to_utf8(outPath));
+			            "deleted " + wide_to_utf8(outPath) +
+			            " [vsize=" + std::to_string(vsize) +
+			            " totalSize=" + std::to_string(vf.totalSize) +
+			            " footerSz=" + std::to_string((uint64_t)sizeof(Footer)) +
+			            " magicOk=" + (vf.magic == Footer::kMagic ? "1" : "0") + "]");
 			out.abort_and_delete();
 			return 1;
 		}
@@ -2857,7 +2932,9 @@ static int inspect_pkg(const std::wstring& inPath)
 	snprintf(info, sizeof(info), "%zu metadata entries (%zu encrypted)", r.entries().size(), nEnc);
 	status::phase(info);
 
-	if (!r.HasGameContent())
+	// Version-1 containers carry no CNT, so HasGameContent is unknown: fall through
+	// and let the outer-PFS probe (naps_pkg_layout.dat / pfs_image.dat) decide.
+	if (!r.HasGameContent() && r.cntOffset() != 0 && !r.entries().empty())
 	{
 		status::warn("Package carries no extractable game content (metadata only).");
 		status::warn("Nothing to pack; use a .ffpkg / .ffpfsc / .exfat image or a game folder instead.");
@@ -2866,15 +2943,32 @@ static int inspect_pkg(const std::wstring& inPath)
 		return 4;
 	}
 
-	// CNT metadata claims game content, but the outer PFS carries no inner image
-	// (pfs_image.dat / naps_pkg_layout.dat) to convert. This packaging shape is not
-	// supported by the direct converter.
-	status::fail("Package metadata lists game content, but no inner game image was found in the "
-	              "outer PFS (pfs_image.dat / naps_pkg_layout.dat). This package shape is not "
-	              "supported by the direct converter.");
-	status::fail("Extract the package contents with Packwright first, or use an already-extracted "
-	              "dump folder / image.");
-	return 1;
+	// CNT metadata claims game content: confirm the outer PFS actually carries the
+	// inner image before handing off to pack_pkg.
+	{
+		plat::Handle pf = plat::open_ro(inPath);
+		pfs::Node naps{}, image{};
+		bool ok = pf != plat::kInvalid && ProbeOuterPfs(r, pf, &naps, &image);
+		if (pf != plat::kInvalid)
+			plat::close(pf);
+		if (!ok)
+		{
+			uint8_t hb[16]{};
+			plat::read_at(pf, hb, 16, r.fih().pfsOffset);
+			fprintf(stderr, "  pfsOff %02x %02x %02x %02x sbOff ", hb[0], hb[1], hb[2], hb[3]);
+			plat::read_at(pf, hb, 16, r.fih().superblockOffset);
+			fprintf(stderr, "%02x %02x %02x %02x pfsOff=%llu sbOff=%llu\n",
+			        hb[0], hb[1], hb[2], hb[3],
+			        (unsigned long long)r.fih().pfsOffset, (unsigned long long)r.fih().superblockOffset);
+			status::fail("Package metadata lists game content, but no inner game image was found in the "
+			              "outer PFS (pfs_image.dat / naps_pkg_layout.dat). This package shape is not "
+			              "supported by the direct converter.");
+			status::fail("Extract the package contents with Packwright first, or use an already-extracted "
+			              "dump folder / image.");
+			return 1;
+		}
+	}
+	return 0;
 }
 
 static std::wstring derive_default_output(const std::wstring& rawInPath, bool isDir, bool isExfat = false, bool isFfpfsc = false, bool isUfs2 = false, bool isPkg = false)
