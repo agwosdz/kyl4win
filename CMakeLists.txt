@@ -136,6 +136,9 @@ target_include_directories(kraken_oracle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DI
 add_executable(pkg_inner_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pkg_inner_test.cpp")
 target_include_directories(pkg_inner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_executable(tui_live_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_live_test.cpp")
+target_include_directories(tui_live_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 add_executable(sha_256_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/sha_256_test.cpp")
 target_include_directories(sha_256_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(sha_256_test PRIVATE zarchive)
@@ -145,7 +148,7 @@ if(MINGW)
 	# PE version info + manifest resource (see resources/kyl4conv.rc).
 	target_sources(kyl4conv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources/kyl4conv.rc")
 	target_include_directories(kyl4conv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources")
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test pfs_blocks_test kraken_test kraken_oracle_test pkg_inner_test sha_256_test)
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test pfs_blocks_test kraken_test kraken_oracle_test pkg_inner_test sha_256_test tui_live_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
 	# Strip the shipped binary: the ~2 MB of DWARF debug sections are the main

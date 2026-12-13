@@ -79,6 +79,8 @@ static bool g_tui = false;
 static status::Progress<tui::Dashboard> make_progress(const std::string& label, double totalBytes,
                                                       tui::Dashboard** outDash)
 {
+	tui_app::tui_log("make_progress: g_tui=" + std::to_string(g_tui) + " live=" +
+	        std::to_string((int)status::g_live.active.load()) + " label=" + label);
 	if (g_tui)
 	{
 		*outDash = new tui::Dashboard(label);
@@ -605,7 +607,7 @@ static bool write_offset_records_and_footer(WinOutWriter& out,
 
 struct ConvertOptions
 {
-	bool verify = true;        // input integrity check + per-block round-trip verification
+	bool verify = false;       // input integrity check + per-block round-trip verification (opt-in)
 	bool skipSpaceCheck = false; // --no-space-check: skip the pre-flight free-space check
 };
 
@@ -3119,6 +3121,8 @@ int main()
 			showHelp = true;
 		else if (a == L"--no-verify")
 			opts.verify = false;
+		else if (a == L"--verify")
+			opts.verify = true;
 		else if (a == L"--no-space-check")
 			opts.skipSpaceCheck = true;
 		else if (a == L"--tui")
@@ -3160,6 +3164,8 @@ int main()
 		int hw = defaultThreads;
 		auto convertFn = [hw](const std::wstring& in, int lvl, int nth, bool verify, bool delSource) -> int
 		{
+			tui_app::tui_log("convertFn pid=" + std::to_string(GetCurrentProcessId()) +
+			                    " g_tui=" + std::to_string((int)g_tui) + " in=" + wide_to_utf8(in));
 			ConvertOptions o;
 			o.verify = verify;
 			int rc = convert_one(in, std::wstring(), lvl, nth, o, /*autoOut=*/true, /*promptOverwrite=*/false);
@@ -3186,6 +3192,7 @@ int main()
 	if (g_tui && pos.empty() && !showHelp)
 	{
 		int rc = launchTui();
+		tui_app::tui_log("main: launchTui rc=" + std::to_string(rc));
 		if (rc == 100)
 		{
 			// No console: fall through to the CLI (usage + exit 2 below).

@@ -78,6 +78,13 @@ public:
 		: m_title(std::move(title)), m_t0(std::chrono::steady_clock::now())
 	{
 		m_active = status::g_isTty && status::g_useAnsi;
+		if (status::g_live.active)
+		{
+			// Interactive TUI is drawing its own frame: mirror progress into it.
+			status::g_live.label = m_title;
+			status::g_live.done = 0;
+			status::g_live.total = 0;
+		}
 		if (m_active)
 		{
 			enter();
@@ -108,6 +115,11 @@ public:
 	{
 		m_done = doneBytes;
 		m_total = totalBytes > 0 ? totalBytes : 1;
+		if (status::g_live.active)
+		{
+			status::g_live.done = (uint64_t)doneBytes;
+			status::g_live.total = (uint64_t)m_total;
+		}
 		if (m_active)
 			draw();
 	}
