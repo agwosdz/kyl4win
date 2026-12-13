@@ -13,6 +13,7 @@
 
 #include "../src/pfs.h"
 #include "../src/pkg_inner.h"
+#include "../src/platform.h"
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool cond, const std::string& name)
@@ -30,18 +31,16 @@ int main(int argc, char** argv)
 	printf("== pkg_inner_test: NAPS layout + inner mount on a real package ==\n");
 	printf("pkg: %ls\n\n", pkgPath.c_str());
 
-	HANDLE f = ::CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-	                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (f == INVALID_HANDLE_VALUE) {
-		printf("  [SKIP] cannot open package (%lu)\n", ::GetLastError());
+	plat::Handle f = plat::open_ro(pkgPath);
+	if (f == plat::kInvalid) {
+		printf("  [SKIP] cannot open package (%lu)\n", ::plat::last_error());
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 0;
 	}
 
 	// Read the FIH to locate the outer PFS.
 	uint8_t fih[0x60] = {};
-	DWORD got = 0;
-	::ReadFile(f, fih, sizeof(fih), &got, nullptr);
+	plat::read_at(f, fih, sizeof(fih), 0);
 	auto rd64 = [&](int o) { int64_t v; memcpy(&v, fih + o, 8); return v; };
 	uint64_t pfsOffset = (uint64_t)rd64(0x10);
 	uint64_t sbOffset = (uint64_t)rd64(0x20);
@@ -52,7 +51,7 @@ int main(int argc, char** argv)
 	std::string err;
 	if (!outer.OpenSource(outerSrc, pfsOffset, sbOffset, true, &err)) {
 		printf("  [FAIL] outer PFS open: %s\n", err.c_str());
-		::CloseHandle(f);
+		::plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
@@ -64,7 +63,7 @@ int main(int argc, char** argv)
 	check(outer.GetFile("pfs_image.dat", &imageNode), "pfs_image.dat found");
 	if (!napsNode.isFile || !imageNode.isFile) {
 		printf("  [FAIL] inner-image files missing\n");
-		::CloseHandle(f);
+		::plat::close(f);
 		return 1;
 	}
 	printf("  naps size = %llu, image size = %llu\n",
@@ -74,7 +73,7 @@ int main(int argc, char** argv)
 	std::vector<uint8_t> naps(napsNode.size);
 	if (!outer.ReadFile(napsNode, 0, naps.data(), naps.size())) {
 		printf("  [FAIL] cannot read naps_pkg_layout.dat\n");
-		::CloseHandle(f);
+		::plat::close(f);
 		return 1;
 	}
 
@@ -82,7 +81,7 @@ int main(int argc, char** argv)
 	pkg_inner::Layout layout;
 	if (!layout.Parse(naps.data(), naps.size(), &err)) {
 		printf("  [FAIL] layout parse: %s\n", err.c_str());
-		::CloseHandle(f);
+		::plat::close(f);
 		return 1;
 	}
 	check(true, "layout parsed");
@@ -105,7 +104,7 @@ int main(int argc, char** argv)
 	pkg_inner::InnerMount mount;
 	if (!mount.Open(imageSrc, layout, &err)) {
 		printf("  [FAIL] inner mount open: %s\n", err.c_str());
-		::CloseHandle(f);
+		::plat::close(f);
 		return 1;
 	}
 	check(true, "inner mount opened (spans built)");
@@ -137,7 +136,7 @@ int main(int argc, char** argv)
 	for (int i = 0; i < (int)sizeof(mid); i++) if (mid[i]) { nonZero = true; break; }
 	printf("  mid-image read: %s (nonZero=%d)\n", midOk ? "ok" : "failed", nonZero ? 1 : 0);
 
-	::CloseHandle(f);
+	::plat::close(f);
 	printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;
 }

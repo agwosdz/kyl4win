@@ -12,10 +12,13 @@
 
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <chrono>
+#include <unistd.h>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -32,14 +35,20 @@ inline bool g_useAnsi = false; // console accepts VT sequences (colors, \r redra
 // supports virtual-terminal processing; enables the latter when available.
 inline void init()
 {
+#ifdef _WIN32
 	HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
 	DWORD mode = 0;
 	g_isTty = (h != INVALID_HANDLE_VALUE) && GetConsoleMode(h, &mode);
 	if (!g_isTty)
 		return;
-	// Try to enable VT processing (Windows 10+). If it fails, fall back to plain output.
+	// Try to enable VT processing (Windows 10+); if it fails, fall back to plain output.
 	if (SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
 		g_useAnsi = true;
+#else
+	g_isTty = ::isatty(1) != 0;
+	// Linux terminals speak VT natively.
+	g_useAnsi = g_isTty;
+#endif
 }
 
 // ---- colors (no-op when !g_useAnsi) ------------------------------------------

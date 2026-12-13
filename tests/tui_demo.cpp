@@ -8,7 +8,9 @@
 // Build:
 //   g++ -std=c++20 -O2 -I src tests/tui_demo.cpp -lkernel32 -o /tmp/tui_demo.exe
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -19,7 +21,9 @@
 
 int main()
 {
-	SetConsoleOutputCP(CP_UTF8); // needed for box/block characters to render
+	#ifdef _WIN32
+	SetConsoleOutputCP(CP_UTF8);
+#endif // needed for box/block characters to render
 	status::init();              // required first: detects TTY + enables VT
 
 	{

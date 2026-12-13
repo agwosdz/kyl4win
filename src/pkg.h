@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#include <windows.h>
+#include "platform.h"
 
 namespace pkg
 {
@@ -95,7 +95,7 @@ public:
 	std::string ContainerType() const;
 
 private:
-	HANDLE m_file = INVALID_HANDLE_VALUE;
+	plat::Handle m_file = plat::kInvalid;
 	FihHeader m_fih;
 	std::string m_contentId;
 	std::vector<MetadataEntry> m_entries;
@@ -111,42 +111,19 @@ private:
 
 inline bool Reader::ReadAt(uint64_t byteOffset, void* buf, size_t n)
 {
-	if (m_file == INVALID_HANDLE_VALUE)
+	if (m_file == plat::kInvalid)
 		return false;
-	OVERLAPPED ov{};
-	ov.Offset = (DWORD)(byteOffset & 0xFFFFFFFFull);
-	ov.OffsetHigh = (DWORD)(byteOffset >> 32);
-	uint8_t* p = static_cast<uint8_t*>(buf);
-	size_t left = n;
-	while (left > 0)
-	{
-		DWORD chunk = (DWORD)((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
-		DWORD got = 0;
-		if (!::ReadFile(m_file, p, chunk, &got, &ov))
-			return false;
-		if (got == 0)
-			return false;
-		p += got;
-		left -= got;
-		ov.Offset += got;
-		if (ov.Offset > 0xFFFFFFFFu)
-		{
-			ov.OffsetHigh++;
-			ov.Offset &= 0xFFFFFFFFu;
-		}
-	}
-	return true;
+	return plat::read_at(m_file, buf, n, byteOffset);
 }
 
 inline bool Reader::Open(const std::wstring& path, std::string* err)
 {
 	Close();
-	m_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-	if (m_file == INVALID_HANDLE_VALUE)
+	m_file = plat::open_ro(path);
+	if (m_file == plat::kInvalid)
 	{
 		if (err)
-			*err = "cannot open package file (Win32 error " + std::to_string(GetLastError()) + ")";
+			*err = "cannot open package file (Win32 error " + std::to_string(plat::last_error()) + ")";
 		return false;
 	}
 	if (!ParseFih(err))
@@ -173,9 +150,9 @@ inline bool Reader::Open(const std::wstring& path, std::string* err)
 
 inline void Reader::Close()
 {
-	if (m_file != INVALID_HANDLE_VALUE)
-		CloseHandle(m_file);
-	m_file = INVALID_HANDLE_VALUE;
+	if (m_file != plat::kInvalid)
+		plat::close(m_file);
+	m_file = plat::kInvalid;
 	m_open = false;
 	m_entries.clear();
 	m_contentId.clear();

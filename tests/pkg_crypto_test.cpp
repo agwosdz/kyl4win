@@ -178,32 +178,11 @@ void TestMultiplyByAlpha()
 
 // ---- file reading helpers for the end-to-end test -----------------------------------------
 
-bool ReadAt(HANDLE file, uint64_t off, void* buf, size_t n)
+bool ReadAt(plat::Handle file, uint64_t off, void* buf, size_t n)
 {
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
-    ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-    uint8_t* p = static_cast<uint8_t*>(buf);
-    size_t left = n;
-    while (left > 0)
-    {
-        DWORD chunk = static_cast<DWORD>((left > 16u * 1024u * 1024u) ? 16u * 1024u * 1024u : left);
-        DWORD got = 0;
-        if (!::ReadFile(file, p, chunk, &got, &ov))
-            return false;
-        if (got == 0)
-            return false;
-        p += got;
-        left -= got;
-        ov.Offset += got;
-        if (ov.Offset > 0xFFFFFFFFu)
-        {
-            ov.OffsetHigh++;
-            ov.Offset &= 0xFFFFFFFFu;
-        }
-    }
-    return true;
+	return plat::read_at(file, buf, n, off);
 }
+
 
 uint64_t Rd64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 uint32_t Rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
@@ -234,11 +213,10 @@ void TestYoteiEndToEnd()
         return;
     }
 
-    HANDLE file = ::CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
+    plat::Handle file = plat::open_ro(pkgPath);
+    if (file == plat::kInvalid)
     {
-        std::printf("  [FAIL] cannot open pkg for raw read (err %lu)\n", GetLastError());
+        std::printf("  [FAIL] cannot open pkg for raw read (err %lu)\n", plat::last_error());
         ++g_fail;
         return;
     }
@@ -254,7 +232,7 @@ void TestYoteiEndToEnd()
     {
         std::printf("  [FAIL] cannot read PFS superblock at 0x%llX\n", (unsigned long long)sbOffset);
         ++g_fail;
-        ::CloseHandle(file);
+        plat::close(file);
         return;
     }
     int64_t version = static_cast<int64_t>(Rd64(sb + 0x00));
@@ -266,7 +244,7 @@ void TestYoteiEndToEnd()
         std::printf("  [FAIL] superblock magic mismatch (got %lld, want %lld)\n",
                     (long long)magic, (long long)pkgcrypto::pfs::kMagic);
         ++g_fail;
-        ::CloseHandle(file);
+        plat::close(file);
         return;
     }
     // The seed is 16 bytes at 0x370.
@@ -407,7 +385,7 @@ void TestYoteiEndToEnd()
               "no PFS/exFAT/UFS2 signature in decrypted sectors");
     }
 
-    ::CloseHandle(file);
+    plat::close(file);
 }
 
 } // namespace

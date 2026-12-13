@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../src/pfs.h"
+#include "../src/platform.h"
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool cond, const std::string& name)
@@ -32,22 +33,20 @@ int main(int argc, char** argv)
 	// For this test we open the PFS directly: the outer PFS starts at pfsOffset (0x10000 for
 	// GTA VI) and the superblock is at superblockOffset. We read those from the FIH manually
 	// to avoid a pkg.h dependency in this test.
-	HANDLE f = CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (f == INVALID_HANDLE_VALUE)
+	plat::Handle f = plat::open_ro(pkgPath);
+	if (f == plat::kInvalid)
 	{
-		printf("  [SKIP] cannot open package (Win32 error %lu)\n", GetLastError());
+		printf("  [SKIP] cannot open package (Win32 error %lu)\n", plat::last_error());
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return g_fail == 0 ? 0 : 1;
 	}
 
 	// Read the FIH header (first 0x60 bytes) to get pfsOffset / superblockOffset.
 	uint8_t fih[0x60] = {};
-	DWORD got = 0;
-	if (!ReadFile(f, fih, sizeof(fih), &got, nullptr) || got < 0x60)
+	if (!plat::read_at(f, fih, sizeof(fih), 0))
 	{
 		printf("  [SKIP] cannot read FIH header\n");
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return g_fail == 0 ? 0 : 1;
 	}
@@ -72,7 +71,7 @@ int main(int argc, char** argv)
 	{
 		printf("  [FAIL] OpenSource: %s\n", err.c_str());
 		++g_fail;
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
@@ -93,7 +92,7 @@ int main(int argc, char** argv)
 	if (!listed)
 	{
 		printf("  %s\n", err.c_str());
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
@@ -158,7 +157,7 @@ int main(int argc, char** argv)
 		++g_fail;
 	}
 
-	CloseHandle(f);
+	plat::close(f);
 	printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;
 }

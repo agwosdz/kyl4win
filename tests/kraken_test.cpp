@@ -17,6 +17,7 @@
 
 #include "../src/pfs.h"
 #include "../src/kraken.h"
+#include "../src/platform.h"
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool cond, const std::string& name)
@@ -123,21 +124,19 @@ int main(int argc, char** argv)
 
 	runSanityChecks();
 
-	HANDLE f = CreateFileW(pkgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (f == INVALID_HANDLE_VALUE)
+	plat::Handle f = plat::open_ro(pkgPath);
+	if (f == plat::kInvalid)
 	{
-		printf("  [SKIP] cannot open package (Win32 error %lu)\n", GetLastError());
+		printf("  [SKIP] cannot open package (Win32 error %lu)\n", plat::last_error());
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return g_fail == 0 ? 0 : 1;
 	}
 
 	uint8_t fih[0x60] = {};
-	DWORD got = 0;
-	if (!ReadFile(f, fih, sizeof(fih), &got, nullptr) || got < 0x60)
+	if (!plat::read_at(f, fih, sizeof(fih), 0))
 	{
 		printf("  [SKIP] cannot read FIH header\n");
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return g_fail == 0 ? 0 : 1;
 	}
@@ -151,7 +150,7 @@ int main(int argc, char** argv)
 	if (!reader.OpenSource(src, pfsOffset, sbOffset, /*skipDecryption=*/true, &err))
 	{
 		printf("  [FAIL] OpenSource: %s\n", err.c_str());
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
@@ -161,7 +160,7 @@ int main(int argc, char** argv)
 	if (!reader.GetFile("naps_pkg_layout.dat", &napsFile))
 	{
 		printf("  [FAIL] naps_pkg_layout.dat not found\n");
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
@@ -169,14 +168,14 @@ int main(int argc, char** argv)
 	if (!reader.ReadFile(napsFile, 0, naps.data(), naps.size()))
 	{
 		printf("  [FAIL] cannot read naps_pkg_layout.dat\n");
-		CloseHandle(f);
+		plat::close(f);
 		printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 		return 1;
 	}
 	printf("  [PASS] naps_pkg_layout.dat read (size=%llu)\n", (unsigned long long)naps.size()); ++g_pass;
 
 	// Parse the NAPS header (mirrors ProsperoNapsLayout.DecodeHeader).
-	if (naps.size() < 16) { printf("  [FAIL] naps blob too small\n"); CloseHandle(f); return 1; }
+	if (naps.size() < 16) { printf("  [FAIL] naps blob too small\n"); plat::close(f); return 1; }
 	auto rdU64 = [&](size_t off) { uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)naps[off + i] << (8 * i); return v; };
 	uint64_t w0 = rdU64(0), w1 = rdU64(8);
 	int numFiles = (int)(w0 & 0xFFFFFF) + 1;
@@ -325,7 +324,7 @@ int main(int argc, char** argv)
 	else
 		printf("  [NOTE] real-span decode is validated by pkg_inner_test (Phase 4)\n");
 
-	CloseHandle(f);
+	plat::close(f);
 	printf("\n==== %d passed, %d failed ====\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;
 }

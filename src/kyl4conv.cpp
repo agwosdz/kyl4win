@@ -22,6 +22,7 @@
 #include <cstdint>
 #include "zarchive/zarchivecommon.h"
 #include "sha_256.h"
+#include "platform.h"
 #include "status.h"
 #include "tui.h"
 #include "tui_app.h"
@@ -35,8 +36,18 @@
 #include <lz4hc.h>
 #include <zstd.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+typedef wchar_t* LPWSTR;
+#define LocalFree(p) ((void)(p))
+#define _wcsnicmp(a, b, n) wcsncasecmp((a), (b), (n))
+#define _wtoi(a) (int)wcstol((a), nullptr, 10)
+#define GetCurrentProcessId() ((int)getpid())
+#endif
+#ifdef _WIN32
 #include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -90,8 +101,14 @@ static status::Progress<tui::Dashboard> make_progress(const std::string& label, 
 	return status::Progress<tui::Dashboard>(label, totalBytes, nullptr);
 }
 
+#ifdef _WIN32
+#define plat_wcsicmp _wcsicmp
+#else
+#define plat_wcsicmp(a, b) wcsncasecmp((a), (b), (size_t)-1)
+#endif
 static std::string wide_to_utf8(std::wstring_view w)
 {
+#ifdef _WIN32
 	if (w.empty())
 		return {};
 	int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -100,10 +117,14 @@ static std::string wide_to_utf8(std::wstring_view w)
 	std::string out((size_t)len, '\0');
 	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
 	return out;
+#else
+	return plat::w2u8v(w);
+#endif
 }
 
-static void print_win_err(const char* prefix, const std::wstring& path, DWORD err)
+static void print_win_err(const char* prefix, const std::wstring& path, int err)
 {
+#ifdef _WIN32
 	LPWSTR msg = nullptr;
 	FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
 	               nullptr, err, 0, (LPWSTR)&msg, 0, nullptr);
@@ -114,25 +135,16 @@ static void print_win_err(const char* prefix, const std::wstring& path, DWORD er
 	while (!msgUtf8.empty() && (msgUtf8.back() == '\r' || msgUtf8.back() == '\n'))
 		msgUtf8.pop_back();
 	fprintf(stderr, "%s (%s): error %lu (%s)\n", prefix, pathUtf8.c_str(), (unsigned long)err, msgUtf8.c_str());
+
+#else
+	fprintf(stderr, "%s: %s (%s)\n", prefix, wide_to_utf8(path).c_str(), plat::err_str(err).c_str());
+#endif
 }
 
-static bool pread_all(HANDLE h, void* b, size_t n, uint64_t off)
+static bool pread_all(plat::Handle h, void* b, size_t n, uint64_t off)
 {
-	uint8_t* p = static_cast<uint8_t*>(b);
-	while (n > 0)
-	{
-		DWORD chunk = static_cast<DWORD>(std::min<size_t>(n, 16u * 1024u * 1024u));
-		OVERLAPPED ov{};
-		ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
-		ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-		DWORD got = 0;
-		if (!ReadFile(h, p, chunk, &got, &ov) || got == 0)
-			return false;
-		p += got;
-		n -= got;
-		off += got;
-	}
-	return true;
+	return plat::read_at(h, b, n, off);
+
 }
 
 // Output writer with a dedicated writer thread.
@@ -147,7 +159,7 @@ static bool pread_all(HANDLE h, void* b, size_t n, uint64_t off)
 // can approach the drive's sequential ceiling.
 struct WinOutWriter
 {
-	HANDLE h = INVALID_HANDLE_VALUE;
+	plat::Handle h = plat::kInvalid;
 	std::wstring path;
 	Sha_256 sha{};
 	uint8_t shaHash[SIZE_OF_SHA_256_HASH]{};
@@ -168,11 +180,10 @@ struct WinOutWriter
 	bool open(const std::wstring& outPath)
 	{
 		path = outPath;
-		h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-		                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-		if (h == INVALID_HANDLE_VALUE)
+		h = plat::create_rw(path);
+		if (h == plat::kInvalid)
 		{
-			print_win_err("cannot open output", path, GetLastError());
+			print_win_err("cannot open output", path, plat::last_error());
 			return false;
 		}
 		sha_256_init(&sha, shaHash);
@@ -206,13 +217,13 @@ struct WinOutWriter
 			// Append to the staging buffer and flush in kWriteChunk-sized pieces.
 			staging.insert(staging.end(), chunk.begin(), chunk.end());
 			size_t off = 0;
+			uint64_t fileOff = opos;
 			while (off < staging.size())
 			{
-				DWORD want = static_cast<DWORD>(std::min<size_t>(staging.size() - off, kWriteChunk));
-				DWORD written = 0;
-				if (!WriteFile(h, staging.data() + off, want, &written, nullptr) || written == 0)
+				size_t want = std::min<size_t>(staging.size() - off, kWriteChunk);
+				if (!plat::write_at(h, staging.data() + off, want, fileOff))
 				{
-					print_win_err("write failed", path, GetLastError());
+					print_win_err("write failed", path, plat::last_error());
 					{
 						std::lock_guard<std::mutex> lk(m_mutex);
 						m_writeFailed = true;
@@ -220,8 +231,10 @@ struct WinOutWriter
 					m_cvWork.notify_all();
 					return;
 				}
-				off += written;
+				off += want;
+				fileOff += want;
 			}
+			opos = fileOff;
 			staging.clear();
 		}
 		// Drain anything left (should be empty once m_stop is set after a finish()).
@@ -289,18 +302,18 @@ struct WinOutWriter
 	{
 		if (!drain())
 			return false;
-		if (!FlushFileBuffers(h))
+		if (!plat::flush(h))
 		{
-			print_win_err("FlushFileBuffers failed", path, GetLastError());
+			print_win_err("FlushFileBuffers failed", path, plat::last_error());
 			return false;
 		}
-		if (!CloseHandle(h))
+		if (!plat::close(h))
 		{
-			h = INVALID_HANDLE_VALUE;
-			print_win_err("CloseHandle failed", path, GetLastError());
+			h = plat::kInvalid;
+			print_win_err("CloseHandle failed", path, plat::last_error());
 			return false;
 		}
-		h = INVALID_HANDLE_VALUE;
+		h = plat::kInvalid;
 		return true;
 	}
 
@@ -315,14 +328,14 @@ struct WinOutWriter
 		m_cvWork.notify_all();
 		if (m_writer.joinable())
 			m_writer.join();
-		if (h != INVALID_HANDLE_VALUE)
+		if (h != plat::kInvalid)
 		{
-			CloseHandle(h);
-			h = INVALID_HANDLE_VALUE;
+			plat::close(h);
+			h = plat::kInvalid;
 		}
 		if (!path.empty())
 		{
-			DeleteFileW(path.c_str());
+			plat::remove_file(path);
 			fprintf(stderr, "removed %s\n", wide_to_utf8(path).c_str());
 		}
 	}
@@ -336,8 +349,8 @@ struct WinOutWriter
 		m_cvWork.notify_all();
 		if (m_writer.joinable())
 			m_writer.join();
-		if (h != INVALID_HANDLE_VALUE)
-			CloseHandle(h);
+		if (h != plat::kInvalid)
+			plat::close(h);
 	}
 };
 
@@ -445,7 +458,7 @@ private:
 // offset records, name table, file tree, metadata sections) via OutputData, then hashes
 // the serialized footer with integrityHash zeroed and closes. So the verified range is
 // [0, footerOffset) plus the zeroed-hash footer, where footerOffset = fsize - sizeof(Footer).
-static bool verify_zar_integrity(HANDLE h, const Footer& f, uint64_t fsize)
+static bool verify_zar_integrity(plat::Handle h, const Footer& f, uint64_t fsize)
 {
 	uint64_t footerOff = fsize - sizeof(Footer);
 	Sha_256 sha{};
@@ -621,45 +634,44 @@ struct ConvertOptions
 static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, int level, int nth,
                        const ConvertOptions& opts)
 {
-	HANDLE ih = CreateFileW(inPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-	if (ih == INVALID_HANDLE_VALUE)
+	plat::Handle ih = plat::open_ro(inPath);
+	if (ih == plat::kInvalid)
 	{
-		print_win_err("cannot open input", inPath, GetLastError());
+		print_win_err("cannot open input", inPath, plat::last_error());
 		return 1;
 	}
-	LARGE_INTEGER li{};
-	if (!GetFileSizeEx(ih, &li) || li.QuadPart < (LONGLONG)sizeof(Footer))
+	uint64_t fsize0 = 0;
+	if (!plat::file_size(ih, fsize0) || fsize0 < (uint64_t)sizeof(Footer))
 	{
 		fprintf(stderr, "not a zstd ZArchive (file too small)\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
-	uint64_t fsize = static_cast<uint64_t>(li.QuadPart);
+	uint64_t fsize = fsize0;
 	Footer f{};
 	if (!pread_all(ih, &f, sizeof(f), fsize - sizeof(f)))
 	{
 		fprintf(stderr, "cannot read footer\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	Footer::Deserialize(&f, &f);
 	if (f.magic != Footer::kMagic || f.totalSize != fsize)
 	{
 		fprintf(stderr, "not a valid ZArchive\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	if (f.version == Footer::kVersionKYL4)
 	{
 		fprintf(stderr, "input is already a KYL4 ZArchive\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	if (f.version != Footer::kVersion1)
 	{
 		fprintf(stderr, "unsupported ZArchive version 0x%08x\n", f.version);
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	if (f.sectionCompressedData.offset != 0 ||
@@ -672,7 +684,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	    (f.sectionOffsetRecords.size % sizeof(CompressionOffsetRecord)) != 0)
 	{
 		fprintf(stderr, "corrupt ZArchive section offsets\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 
@@ -680,14 +692,14 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	if (nrec == 0)
 	{
 		fprintf(stderr, "empty offset records\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	std::vector<CompressionOffsetRecord> rec(nrec);
 	if (!pread_all(ih, rec.data(), f.sectionOffsetRecords.size, f.sectionOffsetRecords.offset))
 	{
 		fprintf(stderr, "cannot read offset records\n");
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 	CompressionOffsetRecord::Deserialize(rec.data(), nrec, rec.data());
@@ -713,7 +725,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		if (ioff[b] > f.sectionCompressedData.size || isz[b] > f.sectionCompressedData.size - ioff[b])
 		{
 			fprintf(stderr, "corrupt block span at block %llu\n", (unsigned long long)b);
-			CloseHandle(ih);
+			plat::close(ih);
 			return 1;
 		}
 	}
@@ -725,7 +737,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		if (!verify_zar_integrity(ih, f, fsize))
 		{
 			status::fail("Input integrity check failed: SHA-256 mismatch (corrupt .zar?)");
-			CloseHandle(ih);
+			plat::close(ih);
 			return 1;
 		}
 		double tv = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
@@ -751,7 +763,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	WinOutWriter out;
 	if (!out.open(outPath))
 	{
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
 
@@ -792,7 +804,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 			bar.cancel();
 			status::fail("Read failed during conversion");
 			out.abort_and_delete();
-			CloseHandle(ih);
+			plat::close(ih);
 			return 1;
 		}
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
@@ -806,7 +818,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 		{
 			bar.cancel();
 			out.abort_and_delete();
-			CloseHandle(ih);
+			plat::close(ih);
 			return 1;
 		}
 		// Compression has copied everything it needs out of `in`; the slot can be refilled.
@@ -821,7 +833,7 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 			{
 				bar.cancel();
 				out.abort_and_delete();
-				CloseHandle(ih);
+				plat::close(ih);
 				return 1;
 			}
 		}
@@ -862,10 +874,10 @@ static int convert_zar(const std::wstring& inPath, const std::wstring& outPath, 
 	{
 		bar.cancel();
 		out.abort_and_delete();
-		CloseHandle(ih);
+		plat::close(ih);
 		return 1;
 	}
-	CloseHandle(ih);
+	plat::close(ih);
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	char buf[256];
 	snprintf(buf, sizeof(buf),
@@ -1057,14 +1069,14 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 	{
 		const std::vector<InputFileItem>& files;
 		size_t fileIdx = 0;
-		HANDLE curH = INVALID_HANDLE_VALUE;
+		plat::Handle curH = plat::kInvalid;
 		uint64_t curRem = 0;
 		uint64_t bytesReadTotal = 0;
 
 		~StreamState()
 		{
-			if (curH != INVALID_HANDLE_VALUE)
-				CloseHandle(curH);
+			if (curH != plat::kInvalid)
+				plat::close(curH);
 		}
 
 		bool read_into(uint8_t* dst, size_t want)
@@ -1074,10 +1086,10 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 			{
 				while (curRem == 0)
 				{
-					if (curH != INVALID_HANDLE_VALUE)
+					if (curH != plat::kInvalid)
 					{
-						CloseHandle(curH);
-						curH = INVALID_HANDLE_VALUE;
+						plat::close(curH);
+						curH = plat::kInvalid;
 					}
 					if (fileIdx >= files.size())
 					{
@@ -1088,26 +1100,24 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 					const auto& item = files[fileIdx++];
 					if (item.size == 0)
 						continue;
-					curH = CreateFileW(item.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-					                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-					if (curH == INVALID_HANDLE_VALUE)
+					curH = plat::open_ro(item.path.wstring());
+					if (curH == plat::kInvalid)
 					{
-						print_win_err("cannot open input file", item.path.wstring(), GetLastError());
+						print_win_err("cannot open input file", item.path.wstring(), plat::last_error());
 						return false;
 					}
 					curRem = item.size;
 				}
 				size_t take = (size_t)std::min<uint64_t>(want - filled, curRem);
-				DWORD got = 0;
-				DWORD chunk = (DWORD)std::min<size_t>(take, 16u * 1024u * 1024u);
-				if (!ReadFile(curH, dst + filled, chunk, &got, nullptr) || got == 0)
+				size_t chunk = std::min<size_t>(take, 16u * 1024u * 1024u);
+				if (!plat::read_at(curH, dst + filled, chunk, filled))
 				{
-					print_win_err("read failed", files[fileIdx - 1].path.wstring(), GetLastError());
+					print_win_err("read failed", files[fileIdx - 1].path.wstring(), plat::last_error());
 					return false;
 				}
-				filled += got;
-				curRem -= got;
-				bytesReadTotal += got;
+				filled += chunk;
+				curRem -= chunk;
+				bytesReadTotal += chunk;
 			}
 			return true;
 		}
@@ -1319,29 +1329,25 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 // Detect an exFAT image by its on-disk identifier ("EXFAT   " at offset 3).
 static bool is_exfat_image(const std::wstring& path)
 {
-	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (h == INVALID_HANDLE_VALUE)
+	plat::Handle h = plat::open_ro(path);
+	if (h == plat::kInvalid)
 		return false;
 	uint8_t buf[16];
-	DWORD got = 0;
-	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
-	CloseHandle(h);
-	return ok && got >= 11 && memcmp(buf + 3, "EXFAT   ", 8) == 0;
+	bool ok = plat::read_at(h, buf, sizeof(buf), 0);
+	plat::close(h);
+	return ok && memcmp(buf + 3, "EXFAT   ", 8) == 0;
 }
 
 // Detect an FFPFSC/PFS image by its PFS magic (int64 20130315 at offset 8).
 static bool is_ffpfsc_image(const std::wstring& path)
 {
-	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (h == INVALID_HANDLE_VALUE)
+	plat::Handle h = plat::open_ro(path);
+	if (h == plat::kInvalid)
 		return false;
 	uint8_t buf[16];
-	DWORD got = 0;
-	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
-	CloseHandle(h);
-	if (!ok || got < 16)
+	bool ok = plat::read_at(h, buf, sizeof(buf), 0);
+	plat::close(h);
+	if (!ok)
 		return false;
 	int64_t magic;
 	memcpy(&magic, buf + 8, 8);
@@ -1352,15 +1358,13 @@ static bool is_ffpfsc_image(const std::wstring& path)
 // FIH "7F 46 49 48" (finalized) or LIH "7F 4C 49 48" (debug patch).
 static bool is_pkg_image(const std::wstring& path)
 {
-	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (h == INVALID_HANDLE_VALUE)
+	plat::Handle h = plat::open_ro(path);
+	if (h == plat::kInvalid)
 		return false;
 	uint8_t buf[8];
-	DWORD got = 0;
-	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
-	CloseHandle(h);
-	if (!ok || got < 4)
+	bool ok = plat::read_at(h, buf, sizeof(buf), 0);
+	plat::close(h);
+	if (!ok)
 		return false;
 	return memcmp(buf, pkg::kFihMagic, 4) == 0 || memcmp(buf, pkg::kLihMagic, 4) == 0;
 }
@@ -1368,18 +1372,13 @@ static bool is_pkg_image(const std::wstring& path)
 // Detect a UFS2 (FFPKG) image by its superblock magic (0x19540119 at 0x10000+0x55C).
 static bool is_ufs2_image(const std::wstring& path)
 {
-	HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-	                       FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (h == INVALID_HANDLE_VALUE)
+	plat::Handle h = plat::open_ro(path);
+	if (h == plat::kInvalid)
 		return false;
 	uint8_t buf[4];
-	OVERLAPPED ov{};
-	ov.Offset = (DWORD)0x1055C;
-	ov.OffsetHigh = 0;
-	DWORD got = 0;
-	BOOL ok = ReadFile(h, buf, sizeof(buf), &got, &ov);
-	CloseHandle(h);
-	if (!ok || got < 4)
+	bool ok = plat::read_at(h, buf, sizeof(buf), 0x1055C);
+	plat::close(h);
+	if (!ok)
 		return false;
 	uint32_t magic = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
 	return magic == 0x19540119;
@@ -2383,9 +2382,8 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 
 	// Open the outer PFS (plaintext for the packages this tool targets). The package file is
 	// re-opened for positional reads by the outer PFS image source.
-	HANDLE pkgFile = ::CreateFileW(inPathW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-	                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (pkgFile == INVALID_HANDLE_VALUE)
+	plat::Handle pkgFile = plat::open_ro(inPathW);
+	if (pkgFile == plat::kInvalid)
 	{
 		status::fail("Cannot open package file for PFS reads");
 		return 1;
@@ -2396,7 +2394,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	                      true, &err))
 	{
 		status::fail("Cannot open outer PFS: " + err);
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 
@@ -2404,7 +2402,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	if (!outer.GetFile("naps_pkg_layout.dat", &napsNode) || !outer.GetFile("pfs_image.dat", &imageNode))
 	{
 		status::fail("Package has no inner game image (naps_pkg_layout.dat / pfs_image.dat missing) — metadata only.");
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 4;
 	}
 
@@ -2413,14 +2411,14 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	if (!outer.ReadFile(napsNode, 0, naps.data(), naps.size()))
 	{
 		status::fail("Cannot read naps_pkg_layout.dat");
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 	pkg_inner::Layout layout;
 	if (!layout.Parse(naps.data(), naps.size(), &err))
 	{
 		status::fail("NAPS layout parse failed: " + err);
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 	{
@@ -2445,7 +2443,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	if (!mount.Open(imageSrc, layout, &err))
 	{
 		status::fail("Inner mount reconstruction failed: " + err);
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 	status::phase("Reconstructed inner image; locating filesystem...");
@@ -2455,7 +2453,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	if (!inner.Open(mount, mount.SuperblockOffset(), &err))
 	{
 		status::fail("Inner PFS walk failed: " + err);
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 
@@ -2466,7 +2464,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	if (!enumerate_pkg(inner, tb, files, &err))
 	{
 		status::fail("Inner scan failed: " + err);
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 
@@ -2485,7 +2483,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	WinOutWriter out;
 	if (!out.open(outPath))
 	{
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 
@@ -2569,7 +2567,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			bar.cancel();
 			status::fail("Read failed while packing package");
 			out.abort_and_delete();
-			::CloseHandle(pkgFile);
+			::plat::close(pkgFile);
 			return 1;
 		}
 		uint64_t b1 = std::min(nblk, b0 + BATCH);
@@ -2578,7 +2576,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		{
 			bar.cancel();
 			out.abort_and_delete();
-			::CloseHandle(pkgFile);
+			::plat::close(pkgFile);
 			return 1;
 		}
 		batchReader.release(batchIdx);
@@ -2592,7 +2590,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			{
 				bar.cancel();
 				out.abort_and_delete();
-				::CloseHandle(pkgFile);
+				::plat::close(pkgFile);
 				return 1;
 			}
 		}
@@ -2614,7 +2612,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		         (unsigned long long)stream.bytesReadTotal, (unsigned long long)totalBytes);
 		status::fail(buf);
 		out.abort_and_delete();
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
 
@@ -2717,10 +2715,39 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	{
 		bar.cancel();
 		out.abort_and_delete();
-		::CloseHandle(pkgFile);
+		::plat::close(pkgFile);
 		return 1;
 	}
-	::CloseHandle(pkgFile);
+	::plat::close(pkgFile);
+
+	// Invalid-package guard: re-read the finished archive and check its integrity
+	// hash. A package whose outer PFS or inner image decodes badly can still produce
+	// a structurally complete but corrupt archive; never leave that behind silently.
+	{
+		plat::Handle vh = plat::open_ro(outPath);
+		if (vh == plat::kInvalid)
+		{
+			status::fail("Cannot re-open output for integrity check: " + wide_to_utf8(outPath));
+			out.abort_and_delete();
+			return 1;
+		}
+		uint64_t vsize = 0;
+		bool vok = plat::file_size(vh, vsize) && vsize >= (uint64_t)sizeof(Footer);
+		Footer vf{};
+		if (vok)
+			vok = plat::read_at(vh, &vf, sizeof(vf), vsize - sizeof(Footer));
+		bool valid = vok && vf.magic == Footer::kMagic &&
+		            verify_zar_integrity(vh, vf, vsize);
+		plat::close(vh);
+		if (!valid)
+		{
+			status::fail("Produced archive failed its integrity check (invalid package content); "
+			            "deleted " + wide_to_utf8(outPath));
+			out.abort_and_delete();
+			return 1;
+		}
+	}
+
 	double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	double pct = totalBytes ? (100.0 * out.opos / totalBytes) : 0.0;
 	char buf[256];
@@ -2796,18 +2823,18 @@ static std::wstring derive_default_output(const std::wstring& rawInPath, bool is
 			return p + (p.back() == L'\\' || p.back() == L'/' ? L"archive.lz4.zar" : L"\\archive.lz4.zar");
 		return p + L".lz4.zar";
 	}
-	if (p.size() >= 8 && _wcsicmp(p.c_str() + p.size() - 8, L".lz4.zar") == 0)
+	if (p.size() >= 8 && plat_wcsicmp(p.c_str() + p.size() - 8, L".lz4.zar") == 0)
 		return p;
 	// Strip known image/archive extensions before appending .lz4.zar.
-	if (p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".zar") == 0)
+	if (p.size() >= 4 && plat_wcsicmp(p.c_str() + p.size() - 4, L".zar") == 0)
 		return p.substr(0, p.size() - 4) + L".lz4.zar";
-	if (isExfat && p.size() >= 6 && _wcsicmp(p.c_str() + p.size() - 6, L".exfat") == 0)
+	if (isExfat && p.size() >= 6 && plat_wcsicmp(p.c_str() + p.size() - 6, L".exfat") == 0)
 		return p.substr(0, p.size() - 6) + L".lz4.zar";
-	if (isFfpfsc && p.size() >= 7 && _wcsicmp(p.c_str() + p.size() - 7, L".ffpfsc") == 0)
+	if (isFfpfsc && p.size() >= 7 && plat_wcsicmp(p.c_str() + p.size() - 7, L".ffpfsc") == 0)
 		return p.substr(0, p.size() - 7) + L".lz4.zar";
-	if (isUfs2 && p.size() >= 6 && _wcsicmp(p.c_str() + p.size() - 6, L".ffpkg") == 0)
+	if (isUfs2 && p.size() >= 6 && plat_wcsicmp(p.c_str() + p.size() - 6, L".ffpkg") == 0)
 		return p.substr(0, p.size() - 6) + L".lz4.zar";
-	if (isPkg && p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".pkg") == 0)
+	if (isPkg && p.size() >= 4 && plat_wcsicmp(p.c_str() + p.size() - 4, L".pkg") == 0)
 		return p.substr(0, p.size() - 4) + L".lz4.zar";
 	return p + L".lz4.zar";
 }
@@ -2892,9 +2919,9 @@ static bool check_space_for_output(const std::wstring& outPath, uint64_t rawByte
 	if (outDir.empty())
 		outDir = L".";
 
-	ULARGE_INTEGER freeBytes, totalBytes, freeUser;
+	uint64_t freeBytes = 0;
 	std::wstring root = outDir.root_path().wstring();
-	if (!GetDiskFreeSpaceExW(root.c_str(), &freeUser, &totalBytes, &freeBytes))
+	if (!plat::free_space(root, freeBytes))
 	{
 		// Non-fatal: we could not query the volume (network path, permissions).
 		status::warn("Could not query free space on " + wide_to_utf8(root) + "; skipping space check");
@@ -2902,7 +2929,7 @@ static bool check_space_for_output(const std::wstring& outPath, uint64_t rawByte
 	}
 
 	uint64_t est = estimate_output_bytes(rawBytes);
-	ULONGLONG freeNow = (ULONGLONG)freeBytes.QuadPart;
+	uint64_t freeNow = freeBytes;
 
 	// Announce the estimate so the user knows what to expect.
 	{
@@ -2989,9 +3016,8 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 			std::string perr;
 			if (probe.Open(inPath, &perr) && !probe.fih().isRetail())
 			{
-				HANDLE pf = ::CreateFileW(inPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-				                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-				if (pf != INVALID_HANDLE_VALUE)
+				plat::Handle pf = plat::open_ro(inPath);
+				if (pf != plat::kInvalid)
 				{
 					pfs::FileImageSource ps(pf);
 					pfs::Reader po;
@@ -3000,7 +3026,7 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 						pfs::Node n;
 						hasInnerImage = po.GetFile("pfs_image.dat", &n) && po.GetFile("naps_pkg_layout.dat", &n);
 					}
-					::CloseHandle(pf);
+					::plat::close(pf);
 				}
 			}
 		}
@@ -3083,12 +3109,18 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 	return convert_zar(inPath, outPath, level, nth, opts);
 }
 
-int main()
+int main(int argc, char** argv)
 {
+#ifdef _WIN32
 	SetConsoleOutputCP(CP_UTF8);
+#endif
 	status::init();
+#ifdef _WIN32
 	DWORD pids[2]{};
 	bool ownConsole = (GetConsoleProcessList(pids, 2) == 1);
+#else
+	bool ownConsole = false;
+#endif
 	auto pauseIfOwnConsole = [&]()
 	{
 		if (ownConsole)
@@ -3100,6 +3132,7 @@ int main()
 		}
 	};
 
+#ifdef _WIN32
 	int wargc = 0;
 	LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
 	if (!wargv)
@@ -3108,6 +3141,13 @@ int main()
 		pauseIfOwnConsole();
 		return 1;
 	}
+#else
+	std::vector<std::wstring> wargvV;
+	for (int i = 1; i < argc; ++i)
+		wargvV.push_back(plat::u82w(argv[i]));
+	LPWSTR* wargv = wargvV.empty() ? nullptr : reinterpret_cast<LPWSTR*>(wargvV.data());
+	int wargc = (int)wargvV.size();
+#endif
 	int defaultThreads = (int)std::thread::hardware_concurrency();
 	if (defaultThreads <= 0)
 		defaultThreads = 8;
