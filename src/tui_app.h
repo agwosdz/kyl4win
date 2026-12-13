@@ -105,6 +105,11 @@ inline void tui_log(const std::string& msg)
 		return;
 	SYSTEMTIME st;
 	GetLocalTime(&st);
+	char stamp[32];
+	std::snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%03d",
+	             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+	fprintf(f, "[%s] %s\n", stamp, msg.c_str());
+	fclose(f);
 #else
 	const char* tmp = std::getenv("TEMP");
 	if (!tmp) tmp = "/tmp";
@@ -826,8 +831,10 @@ public:
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
 		}
+		tui_log("run: pre-loop mode=" + std::to_string((int)m_mode));
 		while (!m_quit)
 		{
+			tui_log("run: loop mode=" + std::to_string((int)m_mode));
 			bool quit = false;
 			switch (m_mode)
 			{
@@ -1207,6 +1214,7 @@ private:
 
 	bool browse()
 	{
+		tui_log("browse: enter");
 		// Resize detection: conhost's buffer-size events are unreliable, so compare
 		// the polled console size against the last frame and redraw when it changed.
 		if (m_screen.width() != m_lastW || m_screen.height() != m_lastH)
@@ -1313,6 +1321,7 @@ private:
 
 			if (m_help)
 				lines = help_lines();
+			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
@@ -1501,6 +1510,7 @@ private:
 
 			if (m_help)
 				lines = help_lines();
+			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			tui_log("options: drawn, waiting for key");
 
@@ -1655,6 +1665,7 @@ private:
 			KeyEvent k = try_key();
 			if (k.key == Key::Escape || (k.key == Key::Char && (k.ch == L'q' || k.ch == L'Q')))
 				status::g_cancel = true;
+			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2))
 			{
@@ -1750,6 +1761,7 @@ private:
 				                      status::c_dim(), "  (sources removed after success)", status::c_reset()));
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(), "Enter convert · Esc back · q quit", status::c_reset()));
+			tui_log("browse: draw n=" + std::to_string(lines.size()));
 			m_screen.draw(lines);
 			tui_log("confirm: drawn (review), waiting for key");
 
@@ -1811,6 +1823,7 @@ private:
 		}
 		lines.push_back(" " + std::string(40, '-'));
 		lines.push_back(line_of(" ", status::c_dim(), "Enter back to browser · q quit", status::c_reset()));
+			tui_log("browse: draw n=" + std::to_string(lines.size()));
 		m_screen.draw(lines);
 
 		KeyEvent k = read_key();
