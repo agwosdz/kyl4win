@@ -830,7 +830,7 @@ private:
 			m_screen.draw(lines);
 
 			KeyEvent k = read_key();
-			tui_log("browse: key=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch) +
+			tui_log("KEY=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch) +
 			        " cursor=" + std::to_string(m_cursor) + " entries=" + std::to_string(m_entries.size()));
 			if (m_help)
 			{

@@ -195,7 +195,10 @@ int main(int argc, char** argv)
 	std::vector<std::wstring> wargvV;
 	for (int i = 1; i < argc; ++i)
 		wargvV.push_back(plat::u82w(argv[i]));
-	LPWSTR* wargv = wargvV.empty() ? nullptr : reinterpret_cast<LPWSTR*>(wargvV.data());
+	std::vector<const wchar_t*> wargvP;
+	for (const std::wstring& w : wargvV)
+		wargvP.push_back(w.c_str());
+	LPWSTR* wargv = wargvP.empty() ? nullptr : const_cast<LPWSTR*>(wargvP.data());
 	int wargc = (int)wargvV.size();
 #endif
 	if (wargc < 3)
