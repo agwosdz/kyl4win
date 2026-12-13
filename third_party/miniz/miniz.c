@@ -33,7 +33,7 @@ typedef unsigned char mz_validate_uint64[sizeof(mz_uint64) == 8 ? 1 : -1];
 #ifdef __cplusplus
 extern "C"
 {
-#endif /* __cplusplus */
+#endif
 
     /* ------------------- zlib-style API's */
 
@@ -156,7 +156,7 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
 
     return ~crc32;
 }
-#endif /* 0 */
+#endif
 
     void mz_free(void *p)
     {
@@ -355,7 +355,7 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         return mz_deflateBound(NULL, source_len);
     }
 
-#endif /* MINIZ_NO_DEFLATE_APIS */
+#endif /*#ifndef MINIZ_NO_DEFLATE_APIS*/
 
 #ifndef MINIZ_NO_INFLATE_APIS
 
@@ -594,7 +594,7 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         return mz_uncompress2(pDest, pDest_len, pSource, &source_len);
     }
 
-#endif /* MINIZ_NO_INFLATE_APIS */
+#endif /*#ifndef MINIZ_NO_INFLATE_APIS*/
 
     const char *mz_error(int err)
     {
@@ -612,11 +612,11 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         return NULL;
     }
 
-#endif /* MINIZ_NO_ZLIB_APIS */
+#endif /*MINIZ_NO_ZLIB_APIS */
 
 #ifdef __cplusplus
 }
-#endif /* __cplusplus */
+#endif
 
 /*
   This is free and unencumbered software released into the public domain.

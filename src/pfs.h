@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -332,13 +333,22 @@ public:
 	uint32_t dinodeSize() const { return m_dinodeSize; }
 	void setDebugRead(bool v) { m_debugRead = v; }
 
+	// Expand a file's block list (12 direct + up to five indirect levels) per LoadFile.
+	// Public for tests: pair with SetImageForTest to drive it on a synthetic image.
+	bool ExpandBlockList(const Inode& ino, std::vector<int32_t>& blocks, std::string* err);
+	// Test hook: install image state (source, base offset, superblock) without a full Open.
+	void SetImageForTest(ImageSource& src, uint64_t baseOffset, const Superblock& hdr)
+	{
+		m_source = &src;
+		m_baseOffset = baseOffset;
+		m_hdr = hdr;
+	}
+
 private:
 	bool OpenSourceImpl(uint64_t baseOffset, uint64_t superblockByteOffset, bool skipDecryption, std::string* err);
 	bool LoadDinodeTable(std::string* err);
 	// Recursively build the node tree from dinode `dino`. Returns the new node's index.
 	int32_t BuildNode(uint32_t dino, int32_t parent, const std::string& name, std::string* err);
-	// Expand a file's block list (direct + indirect + double-indirect) per LoadFile.
-	bool ExpandBlockList(const Inode& ino, std::vector<int32_t>& blocks, std::string* err);
 	// Resolve a path (relative to uroot) to a node index. Returns -1 if not found.
 	int32_t ResolvePath(const std::string& path) const;
 
@@ -699,24 +709,31 @@ inline bool Reader::ExpandBlockList(const Inode& ino, std::vector<int32_t>& bloc
 	// the single-indirect block (3362466) and the double-indirect pointer table (3362467) both hold
 	// exactly 1820 entries; entry 1820 onward is garbage.
 	//
-	// Tree shape (GTA VI's 3.3M-block pfs_image.dat): indirect[0] = single indirect (block numbers
-	// directly), indirect[1] = double indirect (pointer table -> blocks of block numbers), indirect[2]
-	// = triple indirect (pointer table -> double-indirect pointer tables). The reference
-	// ProsperoPfsReader.LoadFile only walks two levels, so large files fail there; this handles the
-	// full tree.
+	// Tree shape: indirect[0] = single indirect (block numbers directly), indirect[1] = double
+	// indirect (pointer table -> blocks of block numbers), indirect[2] = triple indirect, and so
+	// on for up to five levels — the inode carries five indirect slots. Mirrors upstream
+	// Packwright 1.5.1's ReadIndirectBlocks recursion (ProsperoPfsReader.cs): walk levels in
+	// order, consuming entriesPerBlock entries per index block and descending until level 1
+	// stores block numbers. Every pointer is validated against the image block count (Ndblock),
+	// and a file whose pointers run out before filling its block count is an error.
 	//
 	// Block numbers are PFS-relative: add the image base (m_baseOffset) to every read.
 	uint64_t remaining = ino.blocks;
 	blocks.clear();
+	if (remaining > (uint64_t)INT32_MAX)
+	{
+		if (err) *err = "inode has too many blocks to index";
+		return false;
+	}
 	blocks.resize((size_t)remaining);
-	uint64_t takeDirect = std::min<uint64_t>(remaining, 12);
-	for (uint64_t i = 0; i < takeDirect; i++)
-		blocks[i] = ino.direct[i];
-	uint64_t blockIndexOffset = takeDirect;
-	remaining -= takeDirect;
 
 	// Entries per indirect block.
 	uint64_t entriesPerBlock = m_hdr.blockSize / 36;
+	if (entriesPerBlock == 0)
+	{
+		if (err) *err = "PFS block too small for signed block pointers";
+		return false;
+	}
 
 	std::vector<uint8_t> sigBlock(m_hdr.blockSize);
 
@@ -729,93 +746,64 @@ inline bool Reader::ExpandBlockList(const Inode& ino, std::vector<int32_t>& bloc
 		return true;
 	};
 
-	// Single indirect (depth 1): indirect[0] holds block numbers directly.
-	if (remaining > 0 && ino.indirect[0] > 0)
+	// Upstream ValidateBlockPointer: a data block or index pointer must lie inside the image.
+	auto validBlock = [&](int32_t b) -> bool {
+		return b >= 0 && (uint64_t)b < (uint64_t)m_hdr.ndblock;
+	};
+
+	size_t next = 0;
+	for (uint64_t i = 0; i < 12 && next < blocks.size(); i++)
 	{
-		uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
-		for (uint64_t i = 0; i < n; i++)
+		if (!validBlock(ino.direct[i]))
 		{
-			int32_t val = 0;
-			if (!readEntry(ino.indirect[0], i, &val))
-			{
-				if (err) *err = "cannot read single-indirect block index";
-				return false;
-			}
-			blocks[blockIndexOffset + i] = val;
+			if (err) *err = "inode direct block outside PFS image";
+			return false;
 		}
-		blockIndexOffset += n;
-		remaining -= n;
+		blocks[next++] = ino.direct[i];
 	}
 
-	// Double indirect (depth 2): indirect[1] is a pointer table holding up to entriesPerBlock
-	// pointers; each pointer names a block of block numbers. Bounded by the table capacity — if the
-	// table is exhausted but blocks remain, the triple-indirect level takes over.
-	if (remaining > 0 && ino.indirect[1] > 0)
-	{
-		uint64_t dCap = std::min<uint64_t>(remaining, entriesPerBlock);
-		for (uint64_t j = 0; j < dCap && remaining > 0; j++)
+	// Indirect levels: recursive descent mirroring upstream ReadIndirectBlocks.
+	std::function<bool(int, int32_t)> walk = [&](int level, int32_t indexBlock) -> bool {
+		if (!validBlock(indexBlock))
 		{
-			int32_t childBlock = 0;
-			if (!readEntry(ino.indirect[1], j, &childBlock))
+			if (err) *err = "inode indirect block outside PFS image";
+			return false;
+		}
+		if (indexBlock == 0)
+		{
+			if (err) *err = "inode has a missing level-" + std::to_string(level) + " indirect block";
+			return false;
+		}
+		for (uint64_t i = 0; i < entriesPerBlock && next < blocks.size(); i++)
+		{
+			int32_t ptr = 0;
+			if (!readEntry(indexBlock, i, &ptr))
 			{
-				if (err) *err = "cannot read double-indirect pointer";
+				if (err) *err = "cannot read level-" + std::to_string(level) + " indirect entry";
 				return false;
 			}
-			uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
-			for (uint64_t i = 0; i < n; i++)
+			if (!validBlock(ptr))
 			{
-				int32_t val = 0;
-				if (!readEntry(childBlock, i, &val))
-				{
-					if (err) *err = "cannot read double-indirect block entry";
-					return false;
-				}
-				blocks[blockIndexOffset + i] = val;
+				if (err) *err = "inode indirect pointer outside PFS image";
+				return false;
 			}
-			blockIndexOffset += n;
-			remaining -= n;
+			if (level == 1)
+				blocks[next++] = ptr;
+			else if (!walk(level - 1, ptr))
+				return false;
 		}
+		return true;
+	};
+	for (int level = 1; next < blocks.size() && level <= 5; level++)
+	{
+		if (!walk(level, ino.indirect[level - 1]))
+			return false;
 	}
-
-	// Triple indirect (depth 3): indirect[2] is a pointer table holding up to entriesPerBlock
-	// pointers; each pointer names a block that is itself a depth-2 pointer table (each of whose
-	// entries names a block of block numbers).
-	if (remaining > 0 && ino.indirect[2] > 0)
+	if (next != blocks.size())
 	{
-		uint64_t tCap = std::min<uint64_t>(remaining, entriesPerBlock);
-		for (uint64_t j = 0; j < tCap && remaining > 0; j++)
-		{
-			int32_t midTable = 0;
-			if (!readEntry(ino.indirect[2], j, &midTable))
-			{
-				if (err) *err = "cannot read triple-indirect pointer";
-				return false;
-			}
-			// midTable is a depth-2 pointer table: walk its entries, each naming a block of block
-			// numbers.
-			for (uint64_t k = 0; k < entriesPerBlock && remaining > 0; k++)
-			{
-				int32_t childBlock = 0;
-				if (!readEntry(midTable, k, &childBlock))
-				{
-					if (err) *err = "cannot read triple-indirect mid pointer";
-					return false;
-				}
-				uint64_t n = std::min<uint64_t>(remaining, entriesPerBlock);
-				for (uint64_t i = 0; i < n; i++)
-				{
-					int32_t val = 0;
-					if (!readEntry(childBlock, i, &val))
-					{
-						if (err) *err = "cannot read triple-indirect block entry";
-						return false;
-					}
-					blocks[blockIndexOffset + i] = val;
-				}
-				blockIndexOffset += n;
-				remaining -= n;
-			}
-		}
+		if (err) *err = "inode has " + std::to_string(blocks.size()) +
+			" data blocks but only " + std::to_string(next) + " block pointers";
+		return false;
 	}
 
 	// NOTE: the reference reader collapses a sequential block list to null (blocks=null) and reads

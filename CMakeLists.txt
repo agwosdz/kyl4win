@@ -122,6 +122,9 @@ add_executable(clip_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/clip_test.cpp")
 add_executable(pfs_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pfs_test.cpp")
 target_include_directories(pfs_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_executable(pfs_blocks_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/pfs_blocks_test.cpp")
+target_include_directories(pfs_blocks_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 add_executable(kraken_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kraken_test.cpp")
 target_include_directories(kraken_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
@@ -138,7 +141,14 @@ target_include_directories(sha_256_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(sha_256_test PRIVATE zarchive)
 
 if(MINGW)
-	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test kraken_test kraken_oracle_test pkg_inner_test sha_256_test)
+	enable_language(RC)
+	# PE version info + manifest resource (see resources/kyl4conv.rc).
+	target_sources(kyl4conv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources/kyl4conv.rc")
+	target_include_directories(kyl4conv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources")
+	foreach(tgt kyl4conv kyl4-ztest zarchive_cli pkg_crypto_test tui_demo clip_test pfs_test pfs_blocks_test kraken_test kraken_oracle_test pkg_inner_test sha_256_test)
 		target_link_options(${tgt} PRIVATE -static -static-libgcc -static-libstdc++)
 	endforeach()
+	# Strip the shipped binary: the ~2 MB of DWARF debug sections are the main
+	# size/entropy trigger for generic-ML AV flags; the executable loses nothing.
+	target_link_options(kyl4conv PRIVATE -s)
 endif()

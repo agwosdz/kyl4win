@@ -6,13 +6,13 @@
 #ifdef __cplusplus
 extern "C"
 {
-#endif /* __cplusplus */
+#endif
 /* ------------------- Low-level Compression API Definitions */
 
 /* Set TDEFL_LESS_MEMORY to 1 to use less memory (compression will be slightly slower, and raw/dynamic blocks will be output more frequently). */
 #ifndef TDEFL_LESS_MEMORY
 #define TDEFL_LESS_MEMORY 0
-#endif /* TDEFL_LESS_MEMORY */
+#endif
 
     /* tdefl_init() compression flags logically OR'd together (low 12 bits contain the max. number of probes per dictionary search): */
     /* TDEFL_DEFAULT_MAX_PROBES: The compressor defaults to 128 dictionary probes per dictionary search. 0=Huffman only, 1=Huffman+LZ (fastest/crap compression), 4095=Huffman+LZ (slowest/best compression). */
@@ -72,13 +72,6 @@ extern "C"
     MINIZ_EXPORT void *tdefl_write_image_to_png_file_in_memory_ex(const void *pImage, int w, int h, int num_chans, size_t *pLen_out, mz_uint level, mz_bool flip);
     MINIZ_EXPORT void *tdefl_write_image_to_png_file_in_memory(const void *pImage, int w, int h, int num_chans, size_t *pLen_out);
 
-    /* Like tdefl_write_image_to_png_file_in_memory_ex(), but can write an indexed (palette) PNG. */
-    /* If plte_size > 0, num_chans must be 1 and pImage holds palette indices. pPlte points to plte_size bytes of RGB triplets */
-    /* (plte_size must be a multiple of 3, at most 768). Optionally pTrns points to trns_size alpha values (one per palette entry, */
-    /* trns_size <= plte_size/3) written as a tRNS chunk. Pass NULL/0 for both to get the same output as _ex(). */
-    MINIZ_EXPORT void *tdefl_write_image_to_png_file_in_memory_ex2(const void *pImage, int w, int h, int num_chans, size_t *pLen_out, mz_uint level, mz_bool flip,
-                                                                   const mz_uint8 *pPlte, int plte_size, const mz_uint8 *pTrns, int trns_size);
-
     /* Output stream interface. The compressor uses this interface to write compressed data. It'll typically be called TDEFL_OUT_BUF_SIZE at a time. */
     typedef mz_bool (*tdefl_put_buf_func_ptr)(const void *pBuf, int len, void *pUser);
 
@@ -120,7 +113,7 @@ enum
     TDEFL_LZ_HASH_SHIFT = (TDEFL_LZ_HASH_BITS + 2) / 3,
     TDEFL_LZ_HASH_SIZE = 1 << TDEFL_LZ_HASH_BITS
 };
-#endif /* TDEFL_LESS_MEMORY */
+#endif
 
     /* The low-level tdefl functions below may be used directly if the above helper functions aren't flexible enough. The low-level functions don't make any heap allocations, unlike the above helper functions. */
     typedef enum
@@ -197,10 +190,10 @@ enum
     /* structure size and allocation mechanism. */
     MINIZ_EXPORT tdefl_compressor *tdefl_compressor_alloc(void);
     MINIZ_EXPORT void tdefl_compressor_free(tdefl_compressor *pComp);
-#endif /* MINIZ_NO_MALLOC */
+#endif
 
 #ifdef __cplusplus
 }
-#endif /* __cplusplus */
+#endif
 
-#endif /* MINIZ_NO_DEFLATE_APIS */
+#endif /*#ifndef MINIZ_NO_DEFLATE_APIS*/

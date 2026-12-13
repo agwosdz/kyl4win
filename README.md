@@ -107,7 +107,7 @@ Tool standard di Exzap/ZArchive (per creare/estrarre `.zar` zstd classici), comp
 
 ## Ricompilazione
 
-Avvia `build.bat` dalla root del progetto: richiede **CMake** e **Ninja** sul `PATH` e produce `build\kyl4conv.exe`, `build\kyl4-ztest.exe`, `build\zarchive.exe`. La toolchain C/C++ viene selezionata in questo ordine:
+Avvia `build.cmd` dalla root del progetto: richiede **CMake**, **Ninja** e **git** sul `PATH` e produce `build\kyl4conv.exe`, `build\kyl4-ztest.exe`, `build\zarchive.exe`. Lo script recupera da solo le dipendenze in `third_party\` (lz4, zstd, miniz, zarchive, Packwright, a ref pin­nate) se mancano, le aggiorna al ref pinnsato se presenti, verifica i marker di versione e riapplica le patch locali di zarchive (`patches/zarchive.patch`); con `KYL4_SKIP_DEPS=1` si omette il recupero. La toolchain C/C++ viene selezionata in questo ordine:
 
 1. **MinGW-w64 portatile** in `.toolchain\mingw64` (se presente).
 2. **MSVC** via Visual Studio o Build Tools, individuato con `vswhere` (componente VC Tools x86/x64; riutilizza l'ambiente VS se già presente).
