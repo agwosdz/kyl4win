@@ -1167,6 +1167,7 @@ private:
 		m_results.clear();
 		int okCount = 0, inspectCount = 0;
 		std::atomic<bool> workerDone{false};
+		status::g_live.active = true; // before the worker can construct a Dashboard
 		std::thread worker([&]
 		{
 			for (const auto& sel : m_selected)
@@ -1195,8 +1196,8 @@ private:
 			workerDone = true;
 		});
 
-		status::g_live.active = true;
 		auto t0 = std::chrono::steady_clock::now();
+		auto lastLog = t0;
 		while (!workerDone.load())
 		{
 			uint64_t done = status::g_live.done.load();
@@ -1217,6 +1218,12 @@ private:
 				  status::fmt_rate(rate), " · eta ", status::fmt_duration(rate > 0 ? (double)(total - done) / rate : -1),
 				  status::c_reset()));
 			m_screen.draw(lines);
+			if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2))
+			{
+				lastLog = std::chrono::steady_clock::now();
+				tui_log("live: done=" + std::to_string(done) + " total=" + std::to_string(total) +
+				        " label=" + status::g_live.label);
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
 		worker.join();
