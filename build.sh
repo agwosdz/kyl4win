@@ -29,6 +29,11 @@ if [ -z "$KYL4_SKIP_DEPS" ]; then
 	fi
 fi
 
+# miniz.h includes miniz_export.h, which upstream miniz lacks; seed the stub.
+if [ ! -f third_party/miniz/miniz_export.h ]; then
+	cp patches/miniz_export.h third_party/miniz/miniz_export.h
+fi
+
 # --- configure + build --------------------------------------------------------
 cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD" --parallel "$JOBS"
