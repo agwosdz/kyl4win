@@ -52,11 +52,27 @@ inline const char* c_red() { return g_useAnsi ? "\x1b[31m" : ""; }
 inline const char* c_cyan() { return g_useAnsi ? "\x1b[36m" : ""; }
 inline const char* c_reset() { return g_useAnsi ? "\x1b[0m" : ""; }
 
+// ---- live progress sink (interactive TUI) ------------------------------------
+//
+// When the interactive TUI runs conversions on a worker thread it draws its own
+// frame inside the alternate screen; the engine's Dashboard mirrors its progress
+// into these atomics so the TUI can render it without leaving the screen.
+struct LiveProgress
+{
+	std::atomic<uint64_t> done{0};
+	std::atomic<uint64_t> total{0};
+	std::atomic<bool> active{false};
+	std::string label;
+};
+inline LiveProgress g_live;
+
 // ---- phase / status lines ----------------------------------------------------
 
 // A scrolling informational line, e.g. status::phase("Verifying input integrity");
 inline void phase(const std::string& msg)
 {
+	if (g_live.active)
+		return; // TUI frame owns the screen
 	if (g_useAnsi)
 		fprintf(stdout, "%s→%s %s\n", c_cyan(), c_reset(), msg.c_str());
 	else
@@ -135,19 +151,6 @@ inline std::string fmt_duration(double seconds)
 	return buf;
 }
 
-// ---- live progress sink (interactive TUI) ------------------------------------
-//
-// When the interactive TUI runs conversions on a worker thread it draws its own
-// frame inside the alternate screen; the engine's Dashboard mirrors its progress
-// into these atomics so the TUI can render it without leaving the screen.
-struct LiveProgress
-{
-	std::atomic<uint64_t> done{0};
-	std::atomic<uint64_t> total{0};
-	std::atomic<bool> active{false};
-	std::string label;
-};
-inline LiveProgress g_live;
 
 // ---- live progress bar -------------------------------------------------------
 
@@ -164,7 +167,7 @@ public:
 		  m_t0(std::chrono::steady_clock::now())
 	{
 		m_active = g_isTty;
-		if (m_active)
+		if (m_active && !g_live.active)
 			draw(0.0);
 	}
 
@@ -173,6 +176,14 @@ public:
 	void update(double doneBytes)
 	{
 		m_done = doneBytes;
+		if (g_live.active)
+		{
+			// The interactive TUI frame owns the screen: mirror the bytes here (the
+			// single source of truth) and never touch stdout.
+			g_live.done = (uint64_t)doneBytes;
+			g_live.total = (uint64_t)m_total;
+			return;
+		}
 		if (m_active)
 			draw(doneBytes);
 		else
@@ -184,6 +195,8 @@ public:
 
 	void finish(const std::string& msg)
 	{
+		if (g_live.active)
+			return; // TUI frame owns the screen; the Results screen reports
 		if (m_active)
 		{
 			draw(m_total); // show 100%
@@ -195,14 +208,14 @@ public:
 
 	void cancel()
 	{
-		if (m_active)
+		if (m_active && !g_live.active)
 			fprintf(stdout, "\n");
 		m_active = false;
 	}
 
 	~ProgressBar()
 	{
-		if (m_active)
+		if (m_active && !g_live.active)
 			fprintf(stdout, "\n");
 	}
 
