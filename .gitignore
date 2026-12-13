@@ -4,9 +4,6 @@ build/
 *.obj
 *.o
 
-# Vendored separate project (own git history) - not part of this repo
-third_party/Packwright/
-
 # Test input packages (large binaries, not source) - never commit
 *.pkg
 

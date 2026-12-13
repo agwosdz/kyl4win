@@ -16,6 +16,7 @@ if not "%KYL4_SKIP_DEPS%"=="1" (
 	if errorlevel 1 (
 		echo note: git not on PATH - skipping dependency fetch, verifying existing trees only
 	) else (
+		if exist "%ROOT%.gitmodules" git -C "%ROOT%." submodule update --init third_party/lz4 third_party/zstd third_party/miniz third_party/zarchive third_party/Packwright >nul 2>nul
 		call :fetch_dep lz4 https://github.com/lz4/lz4.git v1.11.1 aa4647fad575d01a874aaaadcdbe8e6a40e072f5 "%ROOT%third_party\lz4" "%ROOT%third_party\lz4\lib\lz4.h" "LZ4_VERSION_MINOR   11"
 		call :fetch_dep zstd https://github.com/facebook/zstd.git v1.5.7 f8745da6ff1ad1e7bab384bd1f9d742439278e99 "%ROOT%third_party\zstd" "%ROOT%third_party\zstd\lib\zstd.h" "ZSTD_VERSION_RELEASE  7"
 		call :fetch_dep miniz https://github.com/richgel999/miniz.git 3.1.2 77d0dce8627735138c51770d1799a1ef48f2117d "%ROOT%third_party\miniz" "%ROOT%third_party\miniz\miniz.h" "miniz.c 3.1.2"
