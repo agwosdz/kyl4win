@@ -56,7 +56,18 @@ jobs:
             cp build/kyl4conv dist/kyl4conv-linux
           fi
 
-      - uses: actions/upload-artifact@v3
-        with:
-          name: kyl4conv-${{ matrix.name }}
-          path: dist/
+      # The built-in artifact service 500s on this server, so publish via the releases API.
+      - name: Publish binary to a release
+        continue-on-error: true
+        env:
+          FG_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          TAG: ci-${{ github.run_id }}-${{ matrix.name }}
+        run: |
+          set -e
+          rel=$(curl -s -X POST "http://win-server:5000/api/v1/repos/thezizzle/kyl4win/releases" \
+            -H "Authorization: token $FG_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\"}")
+          rid=$(echo "$rel" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+          if [ "${{ matrix.name }}" = "windows" ]; then f=dist/kyl4conv-windows.exe; else f=dist/kyl4conv-linux; fi
+          curl -s -X POST "http://win-server:5000/api/v1/repos/thezizzle/kyl4win/releases/$rid/assets?name=$(basename $f)" \
+            -H "Authorization: token $FG_TOKEN" --data-binary @"$f" -o /dev/null -w "asset HTTP %{http_code}\n"
