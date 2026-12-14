@@ -2338,7 +2338,78 @@ static int pack_ufs2(const std::wstring& inPathW, const std::wstring& outPath, i
 	return 0;
 }
 
-// --- PS5 .pkg -> KYL4 .lz4.zar packer -----------------------------------------
+// --- PS5 .pkg outer-PFS XTS decryption -----------------------------------------
+//
+// Packages built with a passcode (Packwright / LibProsperoPKG) encrypt the OUTER PFS:
+// every 64 KiB block is one AES-XTS-128 data unit. The superblock block is stored plain;
+// filesystem-metadata blocks (dinode table, directory blocks) use tweak = blockIndex | bit47,
+// and file-data blocks use the plain block index. The key ladder is the same as the inner
+// image's: EKPFS = H(H(idx=1)||H(contentId padded 48)||passcode) with SHA3-256, then
+// PfsGenEncKey(EKPFS, seed, newCrypt=true) where seed is the 16 bytes at superblock+0x370.
+// A plaintext outer PFS carries the marker seed "PPRPLAIN-NOAUTH!" and needs no decryption.
+struct OuterXtsSource : pfs::ImageSource
+{
+	plat::Handle file;
+	uint64_t pfsOff;
+	uint32_t blockSize;
+	uint64_t sbBlock;                       // block index of the (plain) superblock
+	std::vector<uint8_t> kinds;             // 0=Data(plain tweak) 1=Signed(bit47) 2=Plain
+	pkgcrypto::AesXtsDecrypt xts;
+	mutable std::vector<uint8_t> blk;       // scratch for one decrypted block
+
+	OuterXtsSource(plat::Handle f, uint64_t pfsOff, uint64_t sbOff, uint32_t blockSize,
+	               const std::string& contentId, const uint8_t seed[16], uint64_t totalBlocks)
+		: file(f), pfsOff(pfsOff), blockSize(blockSize), sbBlock((sbOff - pfsOff) / blockSize)
+	{
+		kinds.assign((size_t)totalBlocks, 1);          // default: Signed metadata
+		if (sbBlock < kinds.size())
+			kinds[sbBlock] = 2;                        // superblock block is plain
+		std::array<uint8_t, 32> ekpfs{};
+		pkgcrypto::DeriveEkpfs(contentId, pkgcrypto::kDefaultDebugPasscode, true, 1, ekpfs);
+		pkgcrypto::XtsKeys keys{};
+		pkgcrypto::DeriveXtsKeys(ekpfs, seed, true, keys);
+		xts.Open(keys.tweakKey.data(), keys.dataKey.data());
+		blk.resize(blockSize);
+	}
+
+	bool ReadAt(uint64_t off, void* buf, size_t n) override;
+	void MarkData(uint64_t firstBlock, uint64_t lastBlockExclusive)
+	{
+		for (uint64_t b = firstBlock; b < lastBlockExclusive && b < kinds.size(); ++b)
+			if (kinds[b] == 1)
+				kinds[b] = 0;
+	}
+};
+
+inline bool OuterXtsSource::ReadAt(uint64_t off, void* buf, size_t n)
+{
+	uint8_t* out = (uint8_t*)buf;
+	while (n > 0)
+	{
+		// Block index is relative to the PFS image base; `off` is an absolute file offset.
+		uint64_t block = (off - pfsOff) / blockSize;
+		uint32_t inside = (uint32_t)((off - pfsOff) % blockSize);
+		uint32_t take = (uint32_t)std::min<size_t>(n, blockSize - inside);
+		// Read the raw block (cache-free; the outer PFS reads are sparse enough).
+		if (kinds[block] != 2)
+		{
+			if (!plat::read_at(file, blk.data(), blockSize, pfsOff + block * blockSize))
+				return false;
+			uint64_t sectorNum = (kinds[block] == 1) ? (block | 0x800000000000ull) : block;
+			xts.DecryptSector(blk.data(), blockSize, sectorNum);
+		}
+		else
+		{
+			if (!plat::read_at(file, blk.data(), blockSize, pfsOff + block * blockSize))
+				return false;
+		}
+		memcpy(out, blk.data() + inside, take);
+		out += take;
+		off += take;
+		n -= take;
+	}
+	return true;
+}
 //
 // Opens a debug .pkg, walks its outer PFS to find pfs_image.dat + naps_pkg_layout.dat, reconstructs
 // the logical inner PFS image lazily (NAPS layout + Kraken decode via pkg_inner.h), enumerates the
@@ -2421,38 +2492,66 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		status::fail("Cannot open package file for PFS reads");
 		return 1;
 	}
+	// The outer PFS is plaintext when its superblock carries the marker seed
+	// "PPRPLAIN-NOAUTH!"; packages built with a passcode encrypt it block-by-block
+	// (XTS). Pick the source accordingly.
+	uint8_t outerSeed[16]{};
+	plat::read_at(pkgFile, outerSeed, sizeof(outerSeed), pkgReader.fih().superblockOffset + 0x370);
+	const bool outerPlain = memcmp(outerSeed, "PPRPLAIN-NOAUTH!", 16) == 0;
+
 	pfs::FileImageSource outerSource(pkgFile);
+	OuterXtsSource* outerXts = nullptr;
+	std::unique_ptr<OuterXtsSource> outerXtsOwn;
 	pfs::Reader outer;
 	pfs::Reader* outerP = &outer;
-	if (!outer.OpenSource(outerSource, pkgReader.fih().pfsOffset, pkgReader.fih().superblockOffset,
-	                      true, &err))
+	uint32_t outerBlockSize = 65536;
 	{
-		status::fail("Cannot open outer PFS: " + err);
-		::plat::close(pkgFile);
-		return 1;
+		uint8_t sb[0x400]{};
+		plat::read_at(pkgFile, sb, sizeof(sb), pkgReader.fih().superblockOffset);
+		memcpy(&outerBlockSize, sb + 0x20, 4);
+	}
+	if (outerPlain)
+	{
+		if (!outer.OpenSource(outerSource, pkgReader.fih().pfsOffset, pkgReader.fih().superblockOffset,
+		                      true, &err))
+		{
+			status::fail("Cannot open outer PFS: " + err);
+			::plat::close(pkgFile);
+			return 1;
+		}
+	}
+	else
+	{
+		uint64_t totalBlocks = pkgReader.fih().pfsSize / outerBlockSize;
+		outerXtsOwn = std::make_unique<OuterXtsSource>(pkgFile, pkgReader.fih().pfsOffset,
+		                 pkgReader.fih().superblockOffset, outerBlockSize, pkgReader.contentId(),
+		                 outerSeed, totalBlocks);
+		outerXts = outerXtsOwn.get();
+		if (!outer.OpenSource(*outerXts, pkgReader.fih().pfsOffset, pkgReader.fih().superblockOffset,
+		                      true, &err))
+		{
+			status::fail("Cannot open encrypted outer PFS: " + err);
+			::plat::close(pkgFile);
+			return 1;
+		}
 	}
 
 	pfs::Node napsNode, imageNode;
 	bool have = outer.GetFile("naps_pkg_layout.dat", &napsNode) &&
 	            outer.GetFile("pfs_image.dat", &imageNode);
-	if (!have)
+	if (have && outerXts)
 	{
-		// Version-1 / encrypted outer images: retry with XTS decryption of the
-		// outer PFS (sectors >= 1) before declaring the package metadata-only.
-		pfs::Reader outerDec;
-		for (int variant = 0; variant < 3 && !have; ++variant)
-		{
-			uint64_t sbOff = variant == 0 ? pkgReader.fih().superblockOffset
-		                     : variant == 1 ? pkgReader.fih().pfsOffset
-		                                     : 0;
-			bool dec = variant != 2;
-			if (!outerDec.OpenSource(outerSource, pkgReader.fih().pfsOffset, sbOff, dec, &err))
-				continue;
-			have = outerDec.GetFile("naps_pkg_layout.dat", &napsNode) &&
-		              outerDec.GetFile("pfs_image.dat", &imageNode);
-			if (have)
-				outerP = &outerDec;
-		}
+		// Only the inner image's data blocks use plain-tweak Data numbering; the layout file
+		// (naps_pkg_layout.dat) is filesystem metadata and stays Signed.
+		uint64_t first = imageNode.offset / outerBlockSize;
+		uint64_t lastExclusive = (imageNode.offset + imageNode.size + outerBlockSize - 1) / outerBlockSize;
+		if (getenv("KYL4_DBG"))
+			fprintf(stderr, "[dbg] image off=%llu size=%llu blocks[%llu,%llu) naps off=%llu size=%llu sbBlock=%llu\n",
+			        (unsigned long long)imageNode.offset, (unsigned long long)imageNode.size,
+			        (unsigned long long)first, (unsigned long long)lastExclusive,
+			        (unsigned long long)napsNode.offset, (unsigned long long)napsNode.size,
+			        (unsigned long long)outerXts->sbBlock);
+		outerXts->MarkData(first, lastExclusive);
 	}
 	if (!have)
 	{
@@ -2481,6 +2580,14 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		status::fail("Cannot read naps_pkg_layout.dat");
 		::plat::close(pkgFile);
 		return 1;
+	}
+	if (getenv("KYL4_DBG"))
+	{
+		fprintf(stderr, "[dbg] naps off=%llu size=%llu needsBL=%d blockCount=%llu first16=",
+		        (unsigned long long)napsNode.offset, (unsigned long long)napsNode.size,
+		        (int)napsNode.needsBlockList, (unsigned long long)napsNode.blockCount);
+		for (int i = 0; i < 16 && i < (int)naps.size(); i++) fprintf(stderr, "%02x", naps[i]);
+		fprintf(stderr, "\n");
 	}
 	pkg_inner::Layout layout;
 	if (!layout.Parse(naps.data(), naps.size(), &err))
@@ -2598,6 +2705,33 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		status::fail("Inner scan failed: " + err);
 		::plat::close(pkgFile);
 		return 1;
+	}
+
+	if (getenv("KYL4_DBG") && !files.empty())
+	{
+		uint8_t head[32]{};
+		bool ok = inner.ReadFile(files[0], 0, head, sizeof(head));
+		fprintf(stderr, "[dbg] inner xts=%d files=%zu first='%s' read=%d head=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+		        (int)xtsSrc.on, files.size(), files[0].path.c_str(), (int)ok,
+		        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
+		for (const auto& f : files)
+		{
+			if (f.path.find("eboot") == std::string::npos)
+				continue;
+			uint8_t eh[16]{};
+			bool eok = inner.ReadFile(f, 0, eh, sizeof(eh));
+			fprintf(stderr, "[dbg] eboot '%s' logOff=%llu size=%llu read=%d head=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+			        f.path.c_str(), (unsigned long long)f.logicalOffset, (unsigned long long)f.size, (int)eok,
+			        eh[0], eh[1], eh[2], eh[3], eh[4], eh[5], eh[6], eh[7]);
+		}
+	}
+
+	if (getenv("KYL4_LIST"))
+	{
+		for (const auto& f : files)
+			fprintf(stderr, "[list] %s\t%llu\n", f.path.c_str(), (unsigned long long)f.size);
+		for (const std::string& d : inner.directories())
+			fprintf(stderr, "[listd] %s\n", d.c_str());
 	}
 
 	uint64_t totalBytes = tb.totalBytes;
@@ -2869,9 +3003,14 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		}
 		uint64_t vsize = 0;
 		bool vok = plat::file_size(vh, vsize) && vsize >= (uint64_t)sizeof(Footer);
+		// The footer is stored big-endian; read the raw bytes then deserialize (bswap)
+		// before comparing fields, else magic/version/totalSize read as byte-swapped.
+		Footer vfRaw{};
 		Footer vf{};
 		if (vok)
-			vok = plat::read_at(vh, &vf, sizeof(vf), vsize - sizeof(Footer));
+			vok = plat::read_at(vh, &vfRaw, sizeof(vfRaw), vsize - sizeof(Footer));
+		if (vok)
+			Footer::Deserialize(&vfRaw, &vf);
 		bool valid = vok && vf.magic == Footer::kMagic &&
 		            verify_zar_integrity(vh, vf, vsize);
 		plat::close(vh);
@@ -3173,20 +3312,44 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 		{
 			pkg::Reader probe;
 			std::string perr;
-			if (probe.Open(inPath, &perr) && !probe.fih().isRetail())
+			bool pok = probe.Open(inPath, &perr);
+			if (getenv("KYL4_DBG"))
+				fprintf(stderr, "[dbg] pkg dispatch: open=%d retail=%d pfsOff=%llu sbOff=%llu pfsSize=%llu cnt=%llu\n",
+				        (int)pok, (int)probe.fih().isRetail(),
+				        (unsigned long long)probe.fih().pfsOffset, (unsigned long long)probe.fih().superblockOffset,
+				        (unsigned long long)probe.fih().pfsSize, (unsigned long long)probe.fih().cntOffset);
+			if (pok && !probe.fih().isRetail())
 			{
 				plat::Handle pf = plat::open_ro(inPath);
-				if (pf != plat::kInvalid)
-				{
-					pfs::FileImageSource ps(pf);
-					pfs::Reader po;
-					if (po.OpenSource(ps, probe.fih().pfsOffset, probe.fih().superblockOffset, true, &perr))
+					if (pf != plat::kInvalid)
 					{
-						pfs::Node n;
-						hasInnerImage = po.GetFile("pfs_image.dat", &n) && po.GetFile("naps_pkg_layout.dat", &n);
+						uint8_t oseed[16]{};
+						plat::read_at(pf, oseed, sizeof(oseed), probe.fih().superblockOffset + 0x370);
+						const bool oplain = memcmp(oseed, "PPRPLAIN-NOAUTH!", 16) == 0;
+						uint32_t obs = 65536;
+						{ uint8_t sb[0x400]{}; plat::read_at(pf, sb, sizeof(sb), probe.fih().superblockOffset); memcpy(&obs, sb + 0x20, 4); }
+						pfs::FileImageSource ps(pf);
+						std::unique_ptr<OuterXtsSource> xtsOwn;
+						pfs::ImageSource* src = &ps;
+						if (!oplain)
+						{
+							xtsOwn = std::make_unique<OuterXtsSource>(pf, probe.fih().pfsOffset,
+							        probe.fih().superblockOffset, obs, probe.contentId(), oseed,
+							        probe.fih().pfsSize / obs);
+							src = xtsOwn.get();
+						}
+						pfs::Reader po;
+						if (po.OpenSource(*src, probe.fih().pfsOffset, probe.fih().superblockOffset, true, &perr))
+						{
+							pfs::Node n;
+							hasInnerImage = po.GetFile("pfs_image.dat", &n) && po.GetFile("naps_pkg_layout.dat", &n);
+						}
+						else if (getenv("KYL4_DBG"))
+							fprintf(stderr, "[dbg] outer probe open failed: %s\n", perr.c_str());
+						if (getenv("KYL4_DBG"))
+							fprintf(stderr, "[dbg] outer probe plain=%d -> hasInner=%d\n", (int)oplain, (int)hasInnerImage);
+						::plat::close(pf);
 					}
-					::plat::close(pf);
-				}
 			}
 		}
 		if (!hasInnerImage)

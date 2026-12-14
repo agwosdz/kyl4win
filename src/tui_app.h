@@ -344,10 +344,12 @@ public:
 			boot.push_back(std::string(status::c_bold()) + "kyl4conv" + status::c_reset());
 			boot.push_back(" Loading...");
 			m_screen.draw(boot);
+			tui_log("run: boot frame drawn, entering loop mode=" + std::to_string((int)m_mode));
 		}
 		while (!m_quit)
 		{
 			bool quit = false;
+			tui_log("run: loop iter mode=" + std::to_string((int)m_mode));
 			switch (m_mode)
 			{
 			case Mode::Browse:  quit = browse();  break;
@@ -507,6 +509,21 @@ private:
 	static std::vector<std::wstring> list_drives()
 	{
 #ifdef _WIN32
+		std::vector<std::wstring> drives;
+		DWORD mask = ::GetLogicalDrives();
+		if (mask == 0)
+			return drives;
+		for (int i = 0; i < 26; i++)
+		{
+			if (!(mask & (1u << i)))
+				continue;
+			WCHAR root[4] = {(WCHAR)(L'A' + i), L':', L'\\', 0};
+			UINT type = ::GetDriveTypeW(root);
+			if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_CDROM)
+				continue; // no media / optical
+			drives.push_back(std::wstring(1, (WCHAR)(L'A' + i)) + L":");
+		}
+		return drives;
 #else
 		std::vector<std::wstring> drives;
 		const char* home = std::getenv("HOME");
@@ -745,6 +762,8 @@ private:
 			// selector bar and its highlight stay in sync after a drive jump or folder
 			// navigation, and pick up drives inserted/removed while the TUI is open.
 			std::vector<std::wstring> drives = list_drives();
+			tui_log("browse: frame drives=" + std::to_string(drives.size()) +
+			        " entries=" + std::to_string(m_entries.size()) + " cwd=" + w2u(m_cwd.wstring()));
 			std::wstring curDrive;
 			if (!m_cwd.empty())
 			{

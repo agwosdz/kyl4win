@@ -611,6 +611,10 @@ inline int32_t Reader::BuildNode(uint32_t dino, int32_t parent, const std::strin
 		uint64_t position = m_baseOffset + (uint64_t)m_hdr.blockSize * blockNum;
 		if (!ReadAt(position, sectorBuf.data(), sectorBuf.size()))
 		{
+			if (getenv("KYL4_DBG"))
+				fprintf(stderr, "[dbg] BuildNode dir-read fail: dino=%u startBlock=%u blockSize=%u base=%llu blockNum=%llu position=%llu\n",
+				        dino, ino.startBlock, m_hdr.blockSize, (unsigned long long)m_baseOffset,
+				        (unsigned long long)blockNum, (unsigned long long)position);
 			if (err) *err = "cannot read directory block";
 			return -1;
 		}
