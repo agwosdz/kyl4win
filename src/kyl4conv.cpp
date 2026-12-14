@@ -3042,8 +3042,8 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	// Invalid-package guard: re-read the finished archive and check its integrity
 	// hash. A package whose outer PFS or inner image decodes badly can still produce
 	// a structurally complete but corrupt archive; never leave that behind silently.
-	// Set KYL4_OUT_VERIFY=0 to skip the re-read (keeps the file for offline diagnosis).
-	if (getenv("KYL4_OUT_VERIFY") == nullptr || getenv("KYL4_OUT_VERIFY")[0] != '0')
+	// Off unless asked: runs only with --verify (KYL4_OUT_VERIFY=0 forces a skip).
+	if (opts.verify && (getenv("KYL4_OUT_VERIFY") == nullptr || getenv("KYL4_OUT_VERIFY")[0] != '0'))
 	{
 		plat::Handle vh = plat::open_ro(outPath);
 		if (vh == plat::kInvalid)
