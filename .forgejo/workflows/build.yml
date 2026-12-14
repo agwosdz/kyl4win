@@ -56,7 +56,7 @@ jobs:
             cp build/kyl4conv dist/kyl4conv-linux
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v3
         with:
           name: kyl4conv-${{ matrix.name }}
           path: dist/
