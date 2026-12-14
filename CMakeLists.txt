@@ -45,6 +45,9 @@ add_library(kyty_miniz STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz_zip.c"
 )
 target_include_directories(kyty_miniz PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz")
+# miniz.h includes "miniz_export.h", which the pinned submodule commit never tracked;
+# vendored copy so a clean submodule checkout still builds.
+target_include_directories(kyty_miniz PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz_compat")
 if(MSVC)
 	target_compile_options(kyty_miniz PRIVATE /W0)
 else()
