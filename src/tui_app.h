@@ -968,13 +968,8 @@ private:
 				if (m_entries.empty())
 					continue;
 				const Entry& e = m_entries[m_cursor];
-				if (!m_selected.empty())
-				{
-					// A selection exists: act on the whole selection.
-					m_mode = Mode::Options;
-					m_optFocus = 0;
-					return false;
-				}
+				// Enter on [..] or a folder ONLY traverses — never advances, even when a
+				// selection exists. Advancing is reserved for files (or a held selection).
 				if (e.isParent)
 				{
 					go_up();
@@ -982,15 +977,16 @@ private:
 				}
 				if (e.isDir)
 				{
-					// Folders cannot be converted directly; the direct action for a
-					// folder is to open it.
 					m_cwd = m_cwd / e.name;
 					refresh();
 					continue;
 				}
-				// A convertible file: direct single-item conversion.
-				m_selected.clear();
-				m_selected.push_back((m_cwd / e.name).wstring());
+				// On a file: advance. With a held selection, act on the whole selection;
+				// otherwise convert the hovered file.
+				if (m_selected.empty())
+				{
+					m_selected.push_back((m_cwd / e.name).wstring());
+				}
 				m_mode = Mode::Options;
 				m_optFocus = 0;
 				return false;

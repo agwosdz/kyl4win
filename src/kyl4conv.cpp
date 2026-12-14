@@ -3415,6 +3415,18 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 	std::wstring outPath = explicitOut.empty()
 	                        ? derive_default_output(inPath, isDir, isExfat, isFfpfsc, isUfs2, isPkg)
 	                        : explicitOut;
+	// Auto-# on collision: when the derived name already exists, append an incrementing
+	// "#" so repeated batch conversions never overwrite each other.
+	if (autoOut)
+	{
+		int n = 1;
+		while (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
+		{
+			fs::path p(outPath);
+			outPath = p.parent_path() / (p.stem().wstring() + L"#" + std::to_wstring(n) + p.extension().wstring());
+			n++;
+		}
+	}
 	// Record the resolved output path so the TUI Results screen can show the actual archive
 	// filename (the engine's convert_one is the single place the output path is decided).
 	tui_app::g_lastOutputPath = outPath;
