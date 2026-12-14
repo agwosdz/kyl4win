@@ -3062,6 +3062,10 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			vok = plat::read_at(vh, &vfRaw, sizeof(vfRaw), vsize - sizeof(Footer));
 		if (vok)
 			Footer::Deserialize(&vfRaw, &vf);
+		// The re-read + SHA-256 over the whole archive is single-threaded and slow on large
+		// outputs; surface a phase so the TUI/CLI shows progress instead of a frozen bar.
+		if (vok)
+			status::phase("Verifying output integrity (SHA-256)...");
 		bool valid = vok && vf.magic == Footer::kMagic &&
 		            verify_zar_integrity(vh, vf, vsize);
 		plat::close(vh);
