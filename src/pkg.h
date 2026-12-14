@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "platform.h"
+#include "pkg_crypto.h"
 
 namespace pkg
 {
@@ -62,8 +63,11 @@ struct FihHeader
 struct MetadataEntry
 {
 	uint32_t id = 0;       // big-endian entry id (e.g. 0x2000 = param.json)
-	uint32_t dataOffset = 0;
-	uint32_t dataSize = 0;
+	uint32_t nameTableOffset = 0; // record[4]: offset into the entry-names table
+	uint32_t flags1 = 0;   // record[8]; bit 0x80000000 = encrypted
+	uint32_t flags2 = 0;   // record[12]; bits 12..15 = key index
+	uint32_t dataOffset = 0; // record[16]: offset from cntOffset
+	uint32_t dataSize = 0;        // record[20]
 	bool encrypted = false; // flags1 bit 0x80000000
 };
 
@@ -86,6 +90,18 @@ public:
 
 	// Metadata entries from the CNT entry table.
 	const std::vector<MetadataEntry>& entries() const { return m_entries; }
+
+	// Read one metadata entry's plaintext bytes (decrypting with `passcode` when protected).
+	// Returns false on I/O or decryption failure.
+	bool ReadEntryData(const MetadataEntry& e, const std::string& passcode, std::vector<uint8_t>& out);
+
+	// The sce_sys-relative file name a metadata entry is exposed as, or empty when the id
+	// has no known name (caller falls back to entry_0xIDID.bin). Mirrors Packwright's
+	// PkgEntryTable.FileNameOf.
+	static std::string EntryFileName(uint32_t id);
+
+	// True for container-bookkeeping ids that are not title content (skipped on extraction).
+	static bool IsSystemEntryId(uint32_t id);
 
 	// True if the CNT lists any entry that looks like game content (a file entry
 	// beyond the well-known metadata ids). For metadata-only packages this is false.
@@ -266,12 +282,17 @@ inline bool Reader::ParseCnt(std::string* err)
 	for (uint32_t i = 0; i < entryCount; i++)
 	{
 		const uint8_t* e = table.data() + (size_t)i * 0x20;
+		auto be32 = [&](int o) {
+			return ((uint32_t)e[o] << 24) | ((uint32_t)e[o + 1] << 16) | ((uint32_t)e[o + 2] << 8) | e[o + 3];
+		};
 		MetadataEntry me;
-		me.id = ((uint32_t)e[0] << 24) | ((uint32_t)e[1] << 16) | ((uint32_t)e[2] << 8) | e[3];
-		uint32_t flags1 = ((uint32_t)e[8] << 24) | ((uint32_t)e[9] << 16) | ((uint32_t)e[10] << 8) | e[11];
-		me.encrypted = (flags1 & 0x80000000u) != 0;
-		me.dataOffset = ((uint32_t)e[20] << 24) | ((uint32_t)e[21] << 16) | ((uint32_t)e[22] << 8) | e[23];
-		me.dataSize = ((uint32_t)e[24] << 24) | ((uint32_t)e[25] << 16) | ((uint32_t)e[26] << 8) | e[27];
+		me.id = be32(0);
+		me.nameTableOffset = be32(4);
+		me.flags1 = be32(8);
+		me.flags2 = be32(12);
+		me.dataOffset = be32(16);
+		me.dataSize = be32(20);
+		me.encrypted = (me.flags1 & 0x80000000u) != 0;
 		m_entries.push_back(me);
 		// Well-known metadata ids are not game content. Anything else with a data
 		// size is treated as potential game content.
@@ -287,6 +308,166 @@ inline std::string Reader::ContainerType() const
 	if (memcmp(m_fih.magic, kFihMagic, 4) == 0) return "FIH";
 	if (memcmp(m_fih.magic, kLihMagic, 4) == 0) return "LIH";
 	return "unknown";
+}
+
+// ---- metadata entry extraction (mirrors Packwright PkgEntryTable / PkgEntryCipher) -------
+
+inline bool Reader::IsSystemEntryId(uint32_t id)
+{
+	switch (id)
+	{
+	case 0x0001: case 0x0010: case 0x0020: case 0x0080: case 0x0100: case 0x0200: case 0x040A:
+		return true;
+	}
+	return false;
+}
+
+inline std::string Reader::EntryFileName(uint32_t id)
+{
+	// sce_sys-relative names, by entry id (LibProsperoPKG table).
+	switch (id)
+	{
+	case 0x0400: return "license.dat";
+	case 0x0401: return "license.info";
+	case 0x0402: return "nptitle.dat";
+	case 0x0403: return "npbind.dat";
+	case 0x0404: return "selfinfo.dat";
+	case 0x0406: return "imageinfo.dat";
+	case 0x0407: return "target-deltainfo.dat";
+	case 0x0408: return "origin-deltainfo.dat";
+	case 0x0409: return "psreserved.dat";
+	case 0x1000: return "param.sfo";
+	case 0x1001: return "playgo-chunk.dat";
+	case 0x1002: return "playgo-chunk.sha";
+	case 0x1003: return "playgo-manifest.xml";
+	case 0x1004: return "pronunciation.xml";
+	case 0x1005: return "pronunciation.sig";
+	case 0x1006: return "pic1.png";
+	case 0x1007: return "pubtoolinfo.dat";
+	case 0x1008: return "app/playgo-chunk.dat";
+	case 0x1009: return "app/playgo-chunk.sha";
+	case 0x100A: return "app/playgo-manifest.xml";
+	case 0x100B: return "shareparam.json";
+	case 0x100C: return "shareoverlayimage.png";
+	case 0x100D: return "save_data.png";
+	case 0x100E: return "shareprivacyguardimage.png";
+	case 0x1200: return "icon0.png";
+	case 0x1220: return "pic0.png";
+	case 0x1240: return "snd0.at9";
+	case 0x1260: return "changeinfo/changeinfo.xml";
+	case 0x1280: return "icon0.dds";
+	case 0x12A0: return "pic0.dds";
+	case 0x12C0: return "pic1.dds";
+	case 0x1480: return "trophy2/trophy00.ucp";
+	case 0x14A0: return "uds/uds00.ucp";
+	case 0x2000: return "param.json";
+	case 0x2010: return "playgo-hash-table.dat";
+	case 0x2011: return "playgo-ficm.dat";
+	case 0x2020: return "uds/npbind.dat";
+	case 0x2021: return "trophy2/npbind.dat";
+	case 0x2040: return "pic2.png";
+	case 0x2060: return "pic2.dds";
+	case 0x3000: return "playgo-scenario.json";
+	default: break;
+	}
+	// Numbered variants.
+	char buf[64];
+	if (id >= 0x1201 && id <= 0x121F) { snprintf(buf, sizeof buf, "icon0_%02u.png", id - 0x1201); return buf; }
+	if (id >= 0x1241 && id <= 0x125F) { snprintf(buf, sizeof buf, "pic1_%02u.png", id - 0x1241); return buf; }
+	if (id >= 0x1261 && id <= 0x127F) { snprintf(buf, sizeof buf, "changeinfo/changeinfo_%02u.xml", id - 0x1261); return buf; }
+	if (id >= 0x1281 && id <= 0x129F) { snprintf(buf, sizeof buf, "icon0_%02u.dds", id - 0x1281); return buf; }
+	if (id >= 0x12C1 && id <= 0x12DF) { snprintf(buf, sizeof buf, "pic1_%02u.dds", id - 0x12C1); return buf; }
+	return std::string();
+}
+
+// AES-128-CBC decrypt (no padding) built on the ECB primitive: P[i] = ECBdec(C[i]) xor C[i-1].
+static inline bool AesCbcDecryptNoPad(const uint8_t* key, const uint8_t* iv,
+                                      const uint8_t* in, size_t len, std::vector<uint8_t>& out)
+{
+	if (len == 0 || (len % 16) != 0)
+		return false;
+	pkgcrypto::AesEcb aes;
+	if (!aes.Open(key))
+		return false;
+	out.resize(len);
+	uint8_t prev[16], dec[16];
+	memcpy(prev, iv, 16);
+	for (size_t o = 0; o < len; o += 16)
+	{
+		aes.DecryptBlock(in + o, dec);
+		for (int i = 0; i < 16; i++)
+			out[o + i] = (uint8_t)(dec[i] ^ prev[i]);
+		memcpy(prev, in + o, 16);
+	}
+	return true;
+}
+
+inline bool Reader::ReadEntryData(const MetadataEntry& e, const std::string& passcode,
+                                  std::vector<uint8_t>& out)
+{
+	if (passcode.size() != 32 || m_contentId.size() != 36)
+		return false;
+	size_t stored = (size_t)((e.dataSize + 15) & ~15u);
+	std::vector<uint8_t> buf(stored);
+	if (!ReadAt(m_fih.cntOffset + e.dataOffset, buf.data(), stored))
+		return false;
+	if (!e.encrypted)
+	{
+		out.assign(buf.data(), buf.data() + e.dataSize);
+		return true;
+	}
+	// The 32-byte table row the entry key is bound to: six BE fields then 8 zero bytes.
+	uint8_t row[32]{};
+	auto put = [&](int o, uint32_t v) {
+		row[o] = (uint8_t)(v >> 24); row[o + 1] = (uint8_t)(v >> 16);
+		row[o + 2] = (uint8_t)(v >> 8); row[o + 3] = (uint8_t)v;
+	};
+	put(0, e.id); put(4, e.nameTableOffset); put(8, e.flags1);
+	put(12, e.flags2); put(16, e.dataOffset); put(20, e.dataSize);
+	uint32_t keyIndex = (e.flags2 >> 12) & 0xF;
+	// Publisher profile (SHA3) when an entry-key table of >= 0xB80 bytes is present.
+	bool publisher = false;
+	for (const auto& x : m_entries)
+		if (x.id == 0x0010 && x.dataSize >= 2944) { publisher = true; break; }
+
+	auto knownMagic = [&](const std::vector<uint8_t>& p) -> int {
+		// 1 = matches, 0 = mismatch, -1 = no known magic.
+		if (e.id == 0x0402)
+			return p.size() >= 4 && p[0] == 'N' && p[1] == 'P' && p[2] == 'T' && p[3] == 'D' ? 1 : 0;
+		if (e.id == 0x0403 || e.id == 0x2020 || e.id == 0x2021)
+			return p.size() >= 4 && p[0] == 0xD2 && p[1] == 0x94 && p[2] == 0xA0 && p[3] == 0x18 ? 1 : 0;
+		return -1;
+	};
+
+	for (int attempt = 0; attempt < 2; attempt++)
+	{
+		bool pub = attempt == 0 ? publisher : !publisher;
+		std::array<uint8_t, 32> keySeed{};
+		if (!pkgcrypto::DeriveEkpfs(m_contentId, passcode, pub, keyIndex, keySeed))
+			return false;
+		std::vector<uint8_t> material(row, row + 32);
+		material.insert(material.end(), keySeed.begin(), keySeed.end());
+		std::array<uint8_t, 32> digest{};
+		if (pub)
+		{
+			if (!pkgcrypto::Sha3_256(material.data(), material.size(), digest))
+				return false;
+		}
+		else
+		{
+			if (!pkgcrypto::Sha256Raw(material.data(), material.size(), digest))
+				return false;
+		}
+		std::vector<uint8_t> plain;
+		if (!AesCbcDecryptNoPad(digest.data() + 16, digest.data(), buf.data(), stored, plain))
+			return false;
+		int km = knownMagic(plain);
+		if (km == 0)
+			continue; // wrong profile
+		out.assign(plain.data(), plain.data() + e.dataSize);
+		return true;
+	}
+	return false;
 }
 
 } // namespace pkg

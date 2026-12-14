@@ -2734,6 +2734,38 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			fprintf(stderr, "[listd] %s\n", d.c_str());
 	}
 
+	// CNT metadata entries (param.json, icons, trophies, playgo, bindings, ...) live in the
+	// package's metadata container, not the inner PFS. Packwright exposes them under sce_sys/
+	// on extraction; do the same so the archive is a complete title folder. Container
+	// bookkeeping ids are skipped. Encrypted entries are decrypted with the debug passcode.
+	std::vector<std::vector<uint8_t>> metaBlobs;
+	for (const auto& me : pkgReader.entries())
+	{
+		if (pkg::Reader::IsSystemEntryId(me.id) || me.dataSize == 0)
+			continue;
+		std::string name = pkg::Reader::EntryFileName(me.id);
+		if (name.empty())
+		{
+			char b[32];
+			snprintf(b, sizeof b, "entry_0x%04X.bin", me.id);
+			name = b;
+		}
+		std::string rel = "sce_sys/" + name;
+		std::vector<uint8_t> data;
+		if (!pkgReader.ReadEntryData(me, pkgcrypto::kDefaultDebugPasscode, data))
+		{
+			status::warn("Could not read metadata entry 0x" + std::to_string(me.id) + " (" + name + ")");
+			continue;
+		}
+		if (!tb.add_file(rel, fs::path(), data.size()))
+		{
+			status::fail("Failed to register metadata file: " + rel);
+			::plat::close(pkgFile);
+			return 1;
+		}
+		metaBlobs.push_back(std::move(data));
+	}
+
 	uint64_t totalBytes = tb.totalBytes;
 	uint64_t nblk = totalBytes == 0 ? 1 : (totalBytes + BS - 1) / BS;
 	size_t nrec = (size_t)((nblk + ENTRIES_PER_OFFSETRECORD - 1) / ENTRIES_PER_OFFSETRECORD);
@@ -2758,8 +2790,11 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 	{
 		const std::vector<pfs::InnerFile>& files;
 		pfs::InnerReader& reader;
+		const std::vector<std::vector<uint8_t>>& meta;
 		size_t fileIdx = 0;
 		uint64_t bytesReadInFile = 0;
+		size_t metaIdx = 0;
+		uint64_t metaRead = 0;
 		uint64_t bytesReadTotal = 0;
 
 		bool read_into(uint8_t* dst, size_t want)
@@ -2769,6 +2804,19 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			{
 				if (fileIdx >= files.size())
 				{
+					// Inner PFS exhausted: serve the CNT metadata blobs next.
+					if (metaIdx < meta.size())
+					{
+						const auto& m = meta[metaIdx];
+						uint64_t remaining = m.size() - metaRead;
+						size_t take = (size_t)std::min<uint64_t>(want - filled, remaining);
+						memcpy(dst + filled, m.data() + metaRead, take);
+						filled += take;
+						metaRead += take;
+						bytesReadTotal += take;
+						if (metaRead == m.size()) { metaIdx++; metaRead = 0; }
+						continue;
+					}
 					memset(dst + filled, 0, want - filled);
 					return true;
 				}
@@ -2797,7 +2845,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			}
 			return true;
 		}
-	} stream{files, inner};
+	} stream{files, inner, metaBlobs};
 
 	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
 	{
