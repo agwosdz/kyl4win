@@ -12,4 +12,5 @@
 	url = https://github.com/facebook/zstd.git
 [submodule "third_party/zarchive"]
 	path = third_party/zarchive
-	url = https://github.com/Exzap/ZArchive.git
+	url = https://github.com/agwosdz/ZArchive.git
+	branch = kyl4
