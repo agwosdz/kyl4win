@@ -76,4 +76,5 @@ jobs:
             | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
           if [ "${{ matrix.name }}" = "windows" ]; then f=dist/kyl4conv-windows.exe; else f=dist/kyl4conv-linux; fi
           curl -s -X POST "$api/releases/$rid/assets?name=$(basename $f)" \
-            -H "Authorization: token $FG_TOKEN" --data-binary @"$f" -o /dev/null -w "asset HTTP %{http_code}\n"
+            -H "Authorization: token $FG_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$f" -o /dev/null -w "asset HTTP %{http_code}\n"

@@ -334,6 +334,11 @@ public:
 	int run(std::function<int(const std::wstring&, int, int, bool, bool)> convert)
 	{
 		load_config();
+		// On POSIX the terminal must be put in raw mode or arrow keys arrive
+		// line-buffered and echoed; the Windows console path manages its own mode.
+#ifndef _WIN32
+		console::Raw raw;
+#endif
 		m_screen.enter();
 		m_cwd = fs::current_path();
 		refresh();
