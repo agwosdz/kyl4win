@@ -1123,8 +1123,16 @@ static int pack_dir(const std::wstring& inDirW, const std::wstring& outPath, int
 				}
 				size_t take = (size_t)std::min<uint64_t>(want - filled, curRem);
 				size_t chunk = std::min<size_t>(take, 16u * 1024u * 1024u);
-				if (!plat::read_at(curH, dst + filled, chunk, filled))
+				// Read at the position WITHIN THE CURRENT FILE, not the position in the
+				// destination buffer (filled) — those differ once a file starts mid-buffer.
+				uint64_t filePos = files[fileIdx - 1].size - curRem;
+				if (!plat::read_at(curH, dst + filled, chunk, filePos))
 				{
+					if (getenv("KYL4_DBG"))
+						fprintf(stderr, "[dbg] read fail: file=%s size=%llu curRem=%llu filled=%zu chunk=%zu filePos=%llu\n",
+						        files[fileIdx - 1].path.wstring().c_str(),
+						        (unsigned long long)files[fileIdx - 1].size, (unsigned long long)curRem,
+						        filled, chunk, (unsigned long long)filePos);
 					print_win_err("read failed", files[fileIdx - 1].path.wstring(), plat::last_error());
 					return false;
 				}
