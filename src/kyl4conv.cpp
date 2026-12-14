@@ -2384,24 +2384,21 @@ struct OuterXtsSource : pfs::ImageSource
 inline bool OuterXtsSource::ReadAt(uint64_t off, void* buf, size_t n)
 {
 	uint8_t* out = (uint8_t*)buf;
+	// Local scratch (not the shared `blk` member) so concurrent decode workers can call this
+	// safely; plat::read_at is positional and thread-safe.
+	std::vector<uint8_t> blk(blockSize);
 	while (n > 0)
 	{
 		// Block index is relative to the PFS image base; `off` is an absolute file offset.
 		uint64_t block = (off - pfsOff) / blockSize;
 		uint32_t inside = (uint32_t)((off - pfsOff) % blockSize);
 		uint32_t take = (uint32_t)std::min<size_t>(n, blockSize - inside);
-		// Read the raw block (cache-free; the outer PFS reads are sparse enough).
+		if (!plat::read_at(file, blk.data(), blockSize, pfsOff + block * blockSize))
+			return false;
 		if (kinds[block] != 2)
 		{
-			if (!plat::read_at(file, blk.data(), blockSize, pfsOff + block * blockSize))
-				return false;
 			uint64_t sectorNum = (kinds[block] == 1) ? (block | 0x800000000000ull) : block;
 			xts.DecryptSector(blk.data(), blockSize, sectorNum);
-		}
-		else
-		{
-			if (!plat::read_at(file, blk.data(), blockSize, pfsOff + block * blockSize))
-				return false;
 		}
 		memcpy(out, blk.data() + inside, take);
 		out += take;
@@ -2791,6 +2788,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 		const std::vector<pfs::InnerFile>& files;
 		pfs::InnerReader& reader;
 		const std::vector<std::vector<uint8_t>>& meta;
+		pkg_inner::InnerMount& mnt;
 		size_t fileIdx = 0;
 		uint64_t bytesReadInFile = 0;
 		size_t metaIdx = 0;
@@ -2799,6 +2797,11 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 
 		bool read_into(uint8_t* dst, size_t want)
 		{
+			// Kick off parallel decode of the spans ahead of the read cursor so the
+			// worker pool stays busy while this batch is consumed.
+			if (fileIdx < files.size())
+				mnt.PrefetchAhead(files[fileIdx].logicalOffset + bytesReadInFile,
+				                  64u * 1024u * 1024u);
 			size_t filled = 0;
 			while (filled < want)
 			{
@@ -2845,7 +2848,7 @@ static int pack_pkg(const std::wstring& inPathW, const std::wstring& outPath, in
 			}
 			return true;
 		}
-	} stream{files, inner, metaBlobs};
+	} stream{files, inner, metaBlobs, mount};
 
 	auto readBatchFn = [&](uint64_t b0, uint8_t* dst, size_t cap) -> bool
 	{

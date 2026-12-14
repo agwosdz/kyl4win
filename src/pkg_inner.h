@@ -20,6 +20,11 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <thread>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <unordered_map>
 
 #include "kraken.h"
 #include "pfs.h"
@@ -124,12 +129,25 @@ public:
 	// pfs::ImageSource: read n bytes at absolute offset `off` into `buf`.
 	bool ReadAt(uint64_t off, void* buf, size_t n) override;
 
+	// Best-effort parallel prefetch: decode (on a worker pool) every span overlapping the
+	// logical range [logPos, logPos+window) that has not been prefetched yet, so a subsequent
+	// ReadAt hits the cache instead of decoding serially. Spans already decoded/cached are
+	// skipped. Returns immediately; decoded spans land in m_prefetch for GetSpanData to consume.
+	void PrefetchAhead(uint64_t logPos, uint64_t window);
+
+	~InnerMount();
+
 private:
 	struct CacheSlot
 	{
 		int index = -1;
 		std::vector<uint8_t> data;
 	};
+
+	// Parallel span-decode pool.
+	void decodeWorker();
+	void startDecoders(int n);
+	void stopDecoders();
 
 	bool BuildSpans(std::string* err);
 	int FindBlock(uint64_t position) const;
@@ -151,6 +169,19 @@ private:
 	int m_nextSlot = 0;
 	uint64_t m_mountSize = 0;
 	uint64_t m_superblockOffset = 0;
+
+	// Parallel decode pool + prefetch cache. m_prefetch holds decoded spans by index; the
+	// worker pool fills it ahead of the read cursor. m_prefetchedUpTo is the logical position
+	// up to which spans have been submitted, so PrefetchAhead never re-submits.
+	std::vector<std::thread> m_decWorkers;
+	std::deque<int> m_decQueue;
+	std::mutex m_decMtx;
+	std::condition_variable m_decCv;
+	bool m_decStop = false;
+	std::unordered_map<int, std::vector<uint8_t>> m_prefetch;
+	std::mutex m_prefMtx;
+	uint64_t m_prefetchedUpTo = 0;
+	std::mutex m_subMtx;
 };
 
 // ---- implementation ------------------------------------------------------------------
@@ -412,6 +443,13 @@ inline bool InnerMount::DecodeSpan(const Span& s, std::vector<uint8_t>& out, std
 
 inline const std::vector<uint8_t>& InnerMount::GetSpanData(int index)
 {
+	// A prefetched (parallel-decoded) span wins.
+	{
+		std::lock_guard<std::mutex> lk(m_prefMtx);
+		auto it = m_prefetch.find(index);
+		if (it != m_prefetch.end())
+			return it->second;
+	}
 	for (auto& slot : m_cache)
 		if (slot.index == index)
 			return slot.data;
@@ -430,6 +468,107 @@ inline const std::vector<uint8_t>& InnerMount::GetSpanData(int index)
 	const std::vector<uint8_t>& result = slot.data;
 	m_nextSlot = (m_nextSlot + 1) % CacheSlots;
 	return result;
+}
+
+// ---- parallel span decode -----------------------------------------------------------
+
+inline void InnerMount::startDecoders(int n)
+{
+	m_decWorkers.reserve((size_t)n);
+	for (int i = 0; i < n; i++)
+		m_decWorkers.emplace_back([this] { decodeWorker(); });
+}
+
+inline void InnerMount::stopDecoders()
+{
+	{
+		std::lock_guard<std::mutex> lk(m_decMtx);
+		m_decStop = true;
+	}
+	m_decCv.notify_all();
+	for (auto& t : m_decWorkers)
+		if (t.joinable())
+			t.join();
+	m_decWorkers.clear();
+}
+
+inline InnerMount::~InnerMount()
+{
+	stopDecoders();
+}
+
+inline void InnerMount::decodeWorker()
+{
+	for (;;)
+	{
+		int index;
+		{
+			std::unique_lock<std::mutex> lk(m_decMtx);
+			m_decCv.wait(lk, [&] { return m_decStop || !m_decQueue.empty(); });
+			if (m_decStop && m_decQueue.empty())
+				return;
+			if (m_decQueue.empty())
+				continue;
+			index = m_decQueue.front();
+			m_decQueue.pop_front();
+		}
+		std::vector<uint8_t> data;
+		std::string err;
+		if (!DecodeSpan(m_spans[index], data, &err))
+			data.assign(m_spans[index].length, 0);
+		std::lock_guard<std::mutex> lk(m_prefMtx);
+		m_prefetch[index] = std::move(data);
+	}
+}
+
+inline void InnerMount::PrefetchAhead(uint64_t logPos, uint64_t window)
+{
+	if (m_spans.empty())
+		return;
+	uint64_t end = logPos + window;
+	if (end > m_mountSize)
+		end = m_mountSize;
+	// Evict prefetched spans that lie entirely behind the read cursor — they have been
+	// consumed and would otherwise accumulate without bound (the image is streamed once).
+	{
+		std::lock_guard<std::mutex> lk(m_prefMtx);
+		for (auto it = m_prefetch.begin(); it != m_prefetch.end();)
+		{
+			const Span& s = m_spans[it->first];
+			if (s.logical + s.length < logPos)
+				it = m_prefetch.erase(it);
+			else
+				++it;
+		}
+	}
+	std::vector<int> todo;
+	{
+		std::lock_guard<std::mutex> lk(m_subMtx);
+		if (logPos > m_prefetchedUpTo)
+			m_prefetchedUpTo = logPos;
+		// Walk spans from the first one at/after the prefetch floor up to `end`.
+		int i = FindSpan(m_prefetchedUpTo);
+		if (i < 0)
+			i = ~i; // insertion point
+		for (; i < (int)m_spans.size() && m_spans[i].logical < end; i++)
+		{
+			int idx = i;
+			{
+				std::lock_guard<std::mutex> lk(m_prefMtx);
+				if (m_prefetch.count(idx))
+					continue;
+			}
+			todo.push_back(idx);
+		}
+	}
+	if (todo.empty())
+		return;
+	{
+		std::lock_guard<std::mutex> lk(m_decMtx);
+		for (int idx : todo)
+			m_decQueue.push_back(idx);
+	}
+	m_decCv.notify_all();
 }
 
 inline int InnerMount::FindSpan(uint64_t pos) const
@@ -483,6 +622,11 @@ inline bool InnerMount::Open(pfs::ImageSource& stored, const Layout& layout, std
 	if (!BuildSpans(err)) return false;
 	m_cache.assign(CacheSlots, CacheSlot());
 	if (!FindSuperblock(err)) return false;
+	// Spin up the parallel span-decode pool (one worker per hardware thread).
+	{
+		unsigned hw = std::thread::hardware_concurrency();
+		startDecoders(hw > 0 ? (int)hw : 4);
+	}
 	return true;
 }
 
