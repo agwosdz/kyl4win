@@ -3423,7 +3423,7 @@ static int convert_one(const std::wstring& inPath, const std::wstring& explicitO
 		while (fs::exists(outPath, ec) && !fs::equivalent(inPath, outPath, ec))
 		{
 			fs::path p(outPath);
-			outPath = p.parent_path() / (p.stem().wstring() + L"#" + std::to_wstring(n) + p.extension().wstring());
+			outPath = (p.parent_path() / (p.stem().wstring() + L"#" + std::to_wstring(n) + p.extension().wstring())).wstring();
 			n++;
 		}
 	}
