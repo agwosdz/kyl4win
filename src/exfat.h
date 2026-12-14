@@ -347,10 +347,9 @@ inline bool Reader::LoadFat(std::string* err)
 	if (m_boot.activeFatIsSecond())
 		fatSector += (uint64_t)m_boot.fatLength; // second FAT (TexFAT)
 	uint64_t fatBytes = (uint64_t)m_boot.fatLength * m_boot.bytesPerSector();
-	// Sanity caps: the FAT cannot hold more entries than clusters (plus the two
-	// header entries), and the fat array must fit comfortably in memory.
-	uint64_t maxFatEntries = (uint64_t)m_boot.clusterCount + 16;
-	if (fatBytes / 4 > maxFatEntries)
+	// The FAT must hold at least one entry per cluster (plus the two header entries).
+	// It may be padded larger than that, so only a too-small FAT is an error.
+	if (fatBytes / 4 < (uint64_t)m_boot.clusterCount + 2)
 	{
 		if (err) *err = "FAT size inconsistent with cluster count";
 		return false;
@@ -410,7 +409,9 @@ inline bool Reader::fatAt(uint32_t cluster, uint32_t* out) const
 {
 	if (!clusterInRange(cluster))
 		return false;
-	size_t idx = (size_t)(cluster - 2);
+	// exFAT indexes the FAT by cluster number (entries 0/1 are reserved), unlike
+	// FAT32 which uses cluster-2.
+	size_t idx = (size_t)cluster;
 	if (idx >= m_fat.size())
 		return false;
 	*out = m_fat[idx];
@@ -779,6 +780,9 @@ inline bool Reader::BuildChain(FileHandle& fh, std::string* err)
 	// ended early, the FAT is corrupt/truncated.
 	if (remaining > 0)
 	{
+		if (err && getenv("KYL4_DBG"))
+			fprintf(stderr, "[dbg] short chain: first=%u size=%llu chainLen=%zu lastCur=%u\n",
+			        fh.firstCluster, (unsigned long long)fh.size, fh.chain.size(), cur);
 		if (err) *err = "file cluster chain ended before its size";
 		return false;
 	}
