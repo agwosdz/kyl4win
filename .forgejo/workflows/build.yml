@@ -60,3 +60,20 @@ jobs:
         with:
           name: kyl4conv-${{ matrix.name }}
           path: dist/
+
+      # Attach the binary to a per-run release so it survives the run and is downloadable.
+      - name: Attach binary to release
+        env:
+          FG_TOKEN: ${{ github.token }}
+          TAG: ci-${{ github.run_id }}
+        run: |
+          set -e
+          api="http://win-server:5000/api/v1/repos/thezizzle/kyl4win"
+          curl -s -X POST "$api/releases" -H "Authorization: token $FG_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"$TAG\",\"name\":\"build $TAG\"}" -o /dev/null || true
+          rid=$(curl -s "$api/releases/tags/$TAG" -H "Authorization: token $FG_TOKEN" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+          if [ "${{ matrix.name }}" = "windows" ]; then f=dist/kyl4conv-windows.exe; else f=dist/kyl4conv-linux; fi
+          curl -s -X POST "$api/releases/$rid/assets?name=$(basename $f)" \
+            -H "Authorization: token $FG_TOKEN" --data-binary @"$f" -o /dev/null -w "asset HTTP %{http_code}\n"
