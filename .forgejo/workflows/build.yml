@@ -1,0 +1,53 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux
+          - os: windows-latest
+            name: windows
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux deps
+        if: matrix.name == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev
+
+      - name: Install Windows deps (MinGW)
+        if: matrix.name == 'windows'
+        run: choco install mingw --no-progress -y
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.name }}" = "windows" ]; then
+            cp build/kyl4conv.exe dist/kyl4conv-windows.exe
+          else
+            cp build/kyl4conv dist/kyl4conv-linux
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kyl4conv-${{ matrix.name }}
+          path: dist/
