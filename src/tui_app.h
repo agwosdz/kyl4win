@@ -395,21 +395,10 @@ private:
 		if (!f)
 			return;
 		std::string line;
-		bool inQueue = false;
 		while (std::getline(f, line))
 		{
 			if (line.empty())
 				continue;
-			if (line == "[queue]")
-			{
-				inQueue = true;
-				continue;
-			}
-			if (inQueue)
-			{
-				m_selected.push_back(u2w(line));
-				continue;
-			}
 			auto eq = line.find('=');
 			if (eq == std::string::npos)
 				continue;
@@ -438,10 +427,7 @@ private:
 		  << "deletesource=" << (m_deleteSource ? 1 : 0) << "\n"
 		  << "sort=" << m_sort << "\n"
 		  << "typefilter=" << m_typeFilter << "\n"
-		  << "showhidden=" << (m_showHidden ? 1 : 0) << "\n"
-		  << "[queue]\n";
-		for (const auto& sel : m_selected)
-			f << w2u(sel) << "\n";
+		  << "showhidden=" << (m_showHidden ? 1 : 0) << "\n";
 	}
 	// ---- state ----
 	Screen& m_screen;
@@ -461,6 +447,11 @@ private:
 	bool m_pendingConvert = false; // set by the S key: start conversion without review
 	std::wstring m_filter;      // '/'-mode filter on the browser list
 	bool m_filtering = false;   // true while typing into the filter
+	// Path prompt for queue export/import ('e' / 'i').
+	bool m_prompting = false;
+	std::wstring m_promptBuf;
+	std::string m_promptLabel;
+	std::function<void(const std::wstring&)> m_promptAction;
 	bool m_help = false;        // key-help overlay shown
 	int m_sort = 0;            // 0 name, 1 size, 2 type
 	int m_typeFilter = 0;      // 0 all, 1 .pkg, 2 .zar, 3 images
@@ -842,8 +833,10 @@ private:
 
 			lines.push_back(" " + std::string(40, '-'));
 			lines.push_back(line_of(" ", status::c_dim(),
-				"1-9/Left/Right drive · Up/Down/Home/End/PgUp/PgDn move · / filter · T type · o sort · H hidden · Space toggle · c clear · Enter/S convert · Esc up · ? help · q quit", status::c_reset()));
+				"1-9/Left/Right drive · Up/Down/Home/End/PgUp/PgDn move · / filter · T type · o sort · H hidden · Space toggle · c clear · e export · i import · Enter/S convert · Esc up · ? help · q quit", status::c_reset()));
 
+			if (m_prompting)
+				lines.push_back(line_of(" ", status::c_cyan(), m_promptLabel, w2u(m_promptBuf), status::c_reset()));
 			if (m_help)
 				lines = help_lines();
 			m_screen.draw(lines);
@@ -851,6 +844,31 @@ private:
 			KeyEvent k = read_key();
 			tui_log("KEY=" + std::to_string((int)k.key) + " ch=" + std::to_string(k.ch) +
 			        " cursor=" + std::to_string(m_cursor) + " entries=" + std::to_string(m_entries.size()));
+			// Path prompt for queue export/import consumes keys until Enter/Esc.
+			if (m_prompting)
+			{
+				if (k.key == Key::Escape)
+				{
+					m_prompting = false;
+					m_promptBuf.clear();
+				}
+				else if (k.key == Key::Enter)
+				{
+					std::wstring p = m_promptBuf;
+					auto act = m_promptAction;
+					m_prompting = false;
+					m_promptBuf.clear();
+					if (act && !p.empty())
+						act(p);
+				}
+				else if (k.key == Key::Backspace)
+				{
+					if (!m_promptBuf.empty()) m_promptBuf.pop_back();
+				}
+				else if (k.key == Key::Char)
+					m_promptBuf.push_back((wchar_t)k.ch);
+				continue;
+			}
 			if (m_help)
 			{
 				m_help = false;
@@ -925,6 +943,39 @@ private:
 			else if (k.key == Key::Char && k.ch == L'T') { m_typeFilter = (m_typeFilter + 1) % 4; refresh(); }
 			else if (k.key == Key::Char && k.ch == L'H') { m_showHidden = !m_showHidden; refresh(); }
 			else if (k.key == Key::Char && k.ch == L'c') { m_selected.clear(); }
+			else if (k.key == Key::Char && k.ch == L'e')
+			{
+				// Export the current queue to a user-chosen path.
+				m_prompting = true;
+				m_promptBuf.clear();
+				m_promptLabel = "Export queue to: ";
+				m_promptAction = [this](const std::wstring& p)
+				{
+					std::ofstream f{fs::path(p)};
+					if (!f) { status::warn("Cannot write queue to " + w2u(p)); return; }
+					for (const auto& sel : m_selected)
+						f << w2u(sel) << "\n";
+					status::phase("Exported " + std::to_string(m_selected.size()) + " queue entries to " + w2u(p));
+				};
+			}
+			else if (k.key == Key::Char && k.ch == L'i')
+			{
+				// Import a queue from a user-chosen path (replaces the selection).
+				m_prompting = true;
+				m_promptBuf.clear();
+				m_promptLabel = "Import queue from: ";
+				m_promptAction = [this](const std::wstring& p)
+				{
+					std::ifstream f{fs::path(p)};
+					if (!f) { status::warn("Cannot read queue from " + w2u(p)); return; }
+					m_selected.clear();
+					std::string line;
+					while (std::getline(f, line))
+						if (!line.empty())
+							m_selected.push_back(u2w(line));
+					status::phase("Imported " + std::to_string(m_selected.size()) + " queue entries from " + w2u(p));
+				};
+			}
 			else if (k.key == Key::Up)   { if (m_cursor > 0) m_cursor--; }
 			else if (k.key == Key::Down) { if (m_cursor + 1 < m_entries.size()) m_cursor++; }
 			else if (k.key == Key::Char && k.ch == L' ')
